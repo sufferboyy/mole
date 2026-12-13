@@ -3,6 +3,7 @@ using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Utils;
 using System.Text;
+using static CounterStrikeSharp.API.Modules.Utils.ChatColors;
 
 namespace Sleeper;
 
@@ -23,7 +24,6 @@ public sealed class SleeperEngine
     private float _progress;
     private float _decoyProgress;
     private bool _defusing;
-    private bool _decoying;
     private bool _decoyLocked;
     private float _lastTick;
     private bool _roundLive;
@@ -60,7 +60,7 @@ public sealed class SleeperEngine
     public void QueueMode(SleeperMode mode)
     {
         _pendingMode = mode;
-        Server.PrintToChatAll($" {green}[SLEEPER]{default} Ruleset queued: {yellow}{mode.ToString().ToLower()}{default}. Applies next round.");
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Ruleset queued: {Yellow}{mode.ToString().ToLower()}{Default}. Applies next round.");
     }
 
     private void CmdMode(CCSPlayerController p, CommandInfo info)
@@ -91,7 +91,7 @@ public sealed class SleeperEngine
         }
 
         _pendingMode = target;
-        Server.PrintToChatAll($" {green}[SLEEPER]{default} Ruleset queued: {yellow}{arg}{default}. Applies next round.");
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Ruleset queued: {Yellow}{arg}{Default}. Applies next round.");
     }
 
     // ---------- round flow ----------
@@ -104,11 +104,11 @@ public sealed class SleeperEngine
             _cfg.ApplyModePreset(_mode);
             SleeperConfig.Save(_host.ModuleDirectory, _cfg);
             _pendingMode = null;
-            Server.PrintToChatAll($" {green}[SLEEPER]{default} Ruleset is now {yellow}{_mode.ToString().ToLowerInvariant()}{default}.");
+            Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Ruleset is now {Yellow}{_mode.ToString().ToLowerInvariant()}{Default}.");
         }
 
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
-        _defusing = false; _decoying = false; _decoyLocked = false;
+        _defusing = false; _decoyLocked = false;
         _infections = 0; _roundLive = true;
         return HookResult.Continue;
     }
@@ -126,7 +126,7 @@ public sealed class SleeperEngine
         if (!_roundLive) return;
 
         var ts = Utilities.GetPlayers()
-            .Where(p => p.IsValid && p.TeamNum == 2 && p.Pawn is { IsAlive: true }
+            .Where(p => p.IsValid && p.TeamNum == 2 && P(p) is { IsAlive: true }
                         && (_cfg.AllowBots || !p.IsBot))
             .ToList();
         if (ts.Count == 0) return;
@@ -151,12 +151,12 @@ public sealed class SleeperEngine
         _lastMoleId = _mole.SteamID;
         Gear(_mole);
 
-        _mole.PrintToChat(" {green}[SLEEPER]{default} You are the {red}MOLE{default}. Hold {yellow}E{default} on the bomb.");
+        _mole.PrintToChat($" {Green}[SLEEPER]{Default} You are the {Red}MOLE{Default}. Hold {Yellow}E{Default} on the bomb.");
         if (_streak > 0)
         {
-            _mole.PrintToChat($" {green}[SLEEPER]{default} You survived. Streak: {_streak}.");
+            _mole.PrintToChat($" {Green}[SLEEPER]{Default} You survived. Streak: {_streak}.");
             if (_streak >= 3) Server.PrintToChatAll(
-                $" {green}[SLEEPER]{default} {yellow}{_mole.PlayerName}{default} is on a {_streak}-round mole streak.");
+                $" {Green}[SLEEPER]{Default} {Yellow}{_mole.PlayerName}{Default} is on a {_streak}-round mole streak.");
         }
 
         if (!_cfg.DecoyEnabled || Random.Shared.NextDouble() > _cfg.DecoyChance) return;
@@ -164,8 +164,8 @@ public sealed class SleeperEngine
         if (decoyPool.Count == 0) return;
 
         _decoy = decoyPool[Random.Shared.Next(decoyPool.Count)];
-        _decoy.PrintToChat(" {orange}[DECOY]{default} You are the {orange}DECOY{default}. " +
-                           $"Hold {yellow}E{default} on the bomb for {_cfg.DecoyCap:0}s — it looks identical but never finishes.");
+        _decoy.PrintToChat($" {Orange}[DECOY]{Default} You are the {Orange}DECOY{Default}. " +
+                           $"Hold {Yellow}E{Default} on the bomb for {_cfg.DecoyCap:0}s — it looks identical but never finishes.");
     }
 
     // ---------- tick ----------
@@ -187,7 +187,7 @@ public sealed class SleeperEngine
     private void TickMole(float delta, CBaseEntity bomb)
     {
         if (_mole == null) { if (_defusing) ResetMole(); return; }
-        var pawn = _mole.Pawn;
+        var pawn = P(_mole);
         if (pawn == null || !pawn.IsAlive || _mole.TeamNum != 2) { if (_defusing) ResetMole(); return; }
         if (bomb == null) { if (_defusing) ResetMole(); return; }
 
@@ -218,17 +218,16 @@ public sealed class SleeperEngine
     private void TickDecoy(float delta, CBaseEntity bomb)
     {
         if (_decoy == null) return;
-        var pawn = _decoy.Pawn;
-        if (pawn == null || !pawn.IsAlive || _decoy.TeamNum != 2) { _decoying = false; return; }
+        var pawn = P(_decoy);
+        if (pawn == null || !pawn.IsAlive || _decoy.TeamNum != 2) return;
         if (bomb == null) return;
 
         var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Length();
         bool engaged = dist <= _cfg.Radius && (_decoy.Buttons & PlayerButtons.Use) != 0;
 
-        if (!engaged) { _decoying = false; _decoyLocked = false; return; }
+        if (!engaged) { _decoyLocked = false; return; }
         if (_decoyLocked) return;
 
-        _decoying = true;
         _decoyProgress += delta;
 
         int pct = (int)Math.Clamp(_decoyProgress / _cfg.DecoyCap * 100, 0, 100);
@@ -244,7 +243,7 @@ public sealed class SleeperEngine
         _decoy.PrintToCenterHtml("<font color='#ff5252'><b>FAILED</b></font><br><font class='fontSize-s'>You are the decoy.</font>");
 
         foreach (var t in Utilities.GetPlayers().Where(p => p.TeamNum == 2))
-            t.PrintToChat($" {orange}[DECOY]{default} A defuse just failed. It was a decoy.");
+            t.PrintToChat($" {Orange}[DECOY]{Default} A defuse just failed. It was a decoy.");
     }
 
     private void CompleteDefuse()
@@ -261,11 +260,11 @@ public sealed class SleeperEngine
         foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3))
         {
             Pay(ct, _cfg.CtHelperReward);
-            ct.PrintToChat($" {green}[SLEEPER]{default} The mole was {yellow}{_mole.PlayerName}{default}. You covered them.");
+            ct.PrintToChat($" {Green}[SLEEPER]{Default} The mole was {Yellow}{_mole.PlayerName}{Default}. You covered them.");
         }
 
-        Server.PrintToChatAll($" {green}[SLEEPER]{default} {yellow}{_mole.PlayerName}{default} was the mole and defused. " +
-                              $"{red}Terrorists lose.{default}");
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} {Yellow}{_mole.PlayerName}{Default} was the mole and defused. " +
+                              $"{Red}Terrorists lose.{Default}");
 
         _nextMole = _mole;
         Server.TerminateRound(RoundEndReason.BombDefused, 5f);
@@ -275,10 +274,10 @@ public sealed class SleeperEngine
 
     private HookResult OnBombDefused(EventBombDefused e, GameEventInfo info)
     {
-        if (_mole is { Pawn.IsAlive: true })
+        if (P(_mole) is { IsAlive: true })
         {
             Pay(_mole, -_cfg.MoleFailPenalty);
-            Server.PrintToChatAll($" {green}[SLEEPER]{default} A CT beat the mole, {yellow}{_mole.PlayerName}{default}, to it.");
+            Server.PrintToChatAll($" {Green}[SLEEPER]{Default} A CT beat the mole, {Yellow}{_mole.PlayerName}{Default}, to it.");
         }
         _roundLive = false;
         return HookResult.Continue;
@@ -286,10 +285,10 @@ public sealed class SleeperEngine
 
     private HookResult OnBombExploded(EventBombExploded e, GameEventInfo info)
     {
-        if (_mole is { Pawn.IsAlive: true })
+        if (P(_mole) is { IsAlive: true })
         {
             Pay(_mole, -_cfg.MoleFailPenalty);
-            Server.PrintToChatAll($" {green}[SLEEPER]{default} The mole was {yellow}{_mole.PlayerName}{default}. They failed.");
+            Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The mole was {Yellow}{_mole.PlayerName}{Default}. They failed.");
         }
         _roundLive = false;
         return HookResult.Continue;
@@ -300,10 +299,10 @@ public sealed class SleeperEngine
         var victim = e.Userid;
         if (victim == null) return HookResult.Continue;
 
-        if (_decoy != null && victim.Slot == _decoy.Slot) { _decoy = null; _decoying = false; }
+        if (_decoy != null && victim.Slot == _decoy.Slot) _decoy = null;
 
         if (_cfg.RevealToSpectators && _mole != null)
-            victim.PrintToChat($" {green}[SLEEPER]{default} Spectating: the mole is {yellow}{_mole.PlayerName}{default}.");
+            victim.PrintToChat($" {Green}[SLEEPER]{Default} Spectating: the mole is {Yellow}{_mole.PlayerName}{Default}.");
 
         if (_mole == null || victim.Slot != _mole.Slot) return HookResult.Continue;
 
@@ -315,27 +314,27 @@ public sealed class SleeperEngine
         {
             Pay(killer, _cfg.HunterReward);
             Stat(killer).Kills++;
-            killer.PrintToChat($" {green}[SLEEPER]{default} You found the mole. +${_cfg.HunterReward}");
+            killer.PrintToChat($" {Green}[SLEEPER]{Default} You found the mole. +${_cfg.HunterReward}");
 
             if (_mode == SleeperMode.Infected && _cfg.InfectionEnabled && _infections < _cfg.MaxInfections)
             {
                 _mole = null;
                 _host.AddTimer(0.4f, () =>
                 {
-                    if (!_roundLive || killer.Pawn is not { IsAlive: true } || killer.TeamNum != 2) return;
+                    if (!_roundLive || P(killer) is not { IsAlive: true } || killer.TeamNum != 2) return;
                     _mole = killer;
                     _infections++;
                     Gear(killer);
                     if (_cfg.GiveKit) killer.GiveNamedItem("item_defuser");
-                    killer.PrintToChat(" {red}[INFECTED]{default} The role is yours now. You are the mole.");
-                    Server.PrintToChatAll($" {green}[SLEEPER]{default} The mole has passed to another T.");
+                    killer.PrintToChat($" {Red}[INFECTED]{Default} The role is yours now. You are the mole.");
+                    Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The mole has passed to another T.");
                 });
                 return HookResult.Continue;
             }
         }
 
-        Server.PrintToChatAll($" {green}[SLEEPER]{default} The mole, {yellow}{_mole.PlayerName}{default}, is down. " +
-                              $"{lightblue}CTs must defuse themselves.");
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The mole, {Yellow}{_mole.PlayerName}{Default}, is down. " +
+                              $"{LightBlue}CTs must defuse themselves.");
         return HookResult.Continue;
     }
 
@@ -353,9 +352,9 @@ public sealed class SleeperEngine
     private HookResult OnRoundEnd(EventRoundEnd e, GameEventInfo info)
     {
         _roundLive = false;
-        _defusing = false; _decoying = false;
+        _defusing = false;
 
-        if (_cfg.Persist && _mole is { Pawn.IsAlive: true }) _nextMole = _mole;
+        if (_cfg.Persist && P(_mole) is { IsAlive: true }) _nextMole = _mole;
         else _nextMole = null;
 
         if (_cfg.Leaderboard) PrintBoard();
@@ -377,15 +376,15 @@ public sealed class SleeperEngine
     private void StartRevealCam()
     {
         if (!_cfg.RevealCam || _mole == null) return;
-        var target = _mole.Pawn;
+        var target = P(_mole);
         if (target == null) return;
 
-        Server.PrintToChatAll($" {green}[SLEEPER]{default} Mole cam: {yellow}{_mole.PlayerName}{default}.");
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Mole cam: {Yellow}{_mole.PlayerName}{Default}.");
 
         foreach (var p in Utilities.GetPlayers())
         {
             if (p.Slot == _mole.Slot) continue;
-            if (p.TeamNum != 1 && p.Pawn is { IsAlive: true }) continue;
+            if (p.TeamNum != 1 && P(p) is { IsAlive: true }) continue;
             Spectate(p, target);
         }
     }
@@ -394,7 +393,7 @@ public sealed class SleeperEngine
     {
         try
         {
-            var pawn = viewer.Pawn;
+            var pawn = P(viewer);
             if (pawn?.ObserverServices == null) return;
             pawn.ObserverServices.ObserverTarget = target.Handle;
             Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_pObserverServices");
@@ -404,13 +403,13 @@ public sealed class SleeperEngine
 
     private void SendIntel()
     {
-        if (!_roundLive || _mole?.Pawn?.AbsOrigin == null) return;
-        var origin = _mole.Pawn.AbsOrigin!;
+        if (!_roundLive || P(_mole)?.AbsOrigin == null) return;
+        var origin = P(_mole).AbsOrigin!;
 
         var sb = new StringBuilder("<b>INTEL</b><br><font class='fontSize-s'>");
-        foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3 && p.Pawn is { IsAlive: true }))
+        foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3 && P(p) is { IsAlive: true }))
         {
-            var d = ct.Pawn!.AbsOrigin! - origin;
+            var d = P(ct)!.AbsOrigin! - origin;
             sb.Append($"{ct.PlayerName}: {d.Length():0}u {Compass(MathF.Atan2(d.Y, d.X) * 180f / MathF.PI)}<br>");
         }
         sb.Append("</font>");
@@ -436,11 +435,17 @@ public sealed class SleeperEngine
 
     // ---------- helpers ----------
 
+    private static CCSPlayerPawn P(CCSPlayerController p)
+    {
+        try { return p?.Pawn?.Value; }
+        catch { return null; }
+    }
+
     private static string Bar(int pct) => new string('█', pct / 5).PadRight(20, '░');
 
     private static bool HasKit(CCSPlayerController p)
     {
-        try { return p.Pawn?.ItemServices?.HasDefuser ?? false; }
+        try { return P(p)?.ItemServices?.HasDefuser ?? false; }
         catch { return false; }
     }
 
@@ -474,7 +479,7 @@ public sealed class SleeperEngine
     {
         var top = _stats.Values.OrderByDescending(s => s.Score).Take(3).ToList();
         if (top.Count == 0) return;
-        Server.PrintToChatAll($" {green}[SLEEPER]{default} Most Wanted:");
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Most Wanted:");
         for (int i = 0; i < top.Count; i++)
             Server.PrintToChatAll($"   {i + 1}. {top[i].Name} — {top[i].Defuses} defused / {top[i].Kills} found / {top[i].Deaths} lost");
     }
