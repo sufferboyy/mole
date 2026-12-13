@@ -1,91 +1,502 @@
-name: build
+using CounterStrikeSharp.API;
+using CounterStrikeSharp.API.Core;
+using CounterStrikeSharp.API.Modules.Commands;
+using CounterStrikeSharp.API.Modules.Entities.Constants;
+using CounterStrikeSharp.API.Modules.Utils;
+using System.Text;
+using static CounterStrikeSharp.API.Modules.Utils.ChatColors;
 
-on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-    paths-ignore: ["dist/**"]
-  pull_request:
-  workflow_dispatch:
+namespace Sleeper;
 
-permissions:
-  contents: write
+public sealed class SleeperEngine
+{
+    private readonly BasePlugin _host;
+    private SleeperConfig _cfg;
 
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+    private SleeperMode _mode = SleeperMode.Standard;
+    private SleeperMode? _pendingMode;
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+    private CCSPlayerController _mole;
+    private CCSPlayerController _nextMole;
+    private CCSPlayerController _decoy;
+    private ulong _lastMoleId;
+    private int _streak;
+    private int _infections;
+    private bool _moleHasKit;
+    private float _progress;
+    private float _decoyProgress;
+    private bool _defusing;
+    private bool _decoyLocked;
+    private float _lastTick;
+    private bool _roundLive;
+    private readonly Dictionary<ulong, MoleStats> _stats = new();
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
+    public SleeperMode Mode => _mode;
+    public SleeperMode? PendingMode => _pendingMode;
 
-      - name: Resolve version
-        id: ver
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "value=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=0.0.0-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-          fi
+    public SleeperEngine(BasePlugin host) => _host = host;
 
-      - name: Check tag matches csproj
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          V=$(grep -oP '(?<=<Version>)[^<]+' Sleeper.csproj)
-          if [[ "$V" != "${GITHUB_REF#refs/tags/v}" ]]; then
-            echo "Tag ${GITHUB_REF#refs/tags/v} does not match csproj version $V"
-            exit 1
-          fi
+    public void Load()
+    {
+        _cfg = SleeperConfig.Load(_host.ModuleDirectory);
+        _mode = _cfg.Mode.Equals("infected", StringComparison.OrdinalIgnoreCase)
+            ? SleeperMode.Infected
+            : SleeperMode.Standard;
 
-      - name: Build
-        run: dotnet build Sleeper.csproj -c Release -p:Version=${{ steps.ver.outputs.value }}
+        _host.RegisterEventHandler<EventRoundStart>(OnRoundStart);
+        _host.RegisterEventHandler<EventRoundFreezeEnd>(OnFreezeEnd);
+        _host.RegisterEventHandler<EventBombDefused>(OnBombDefused);
+        _host.RegisterEventHandler<EventBombExploded>(OnBombExploded);
+        _host.RegisterEventHandler<EventPlayerDeath>(OnPlayerDeath);
+        _host.RegisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
+        _host.RegisterEventHandler<EventRoundEnd>(OnRoundEnd);
+        _host.RegisterEventHandler<EventPlayerDisconnect>(OnDisconnect);
 
-      - name: Package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force stage/plugins/Sleeper | Out-Null
-          Copy-Item bin/Release/net10.0/Sleeper.dll stage/plugins/Sleeper/
-          @"
-          Sleeper ${{ steps.ver.outputs.value }}
-          Extract this zip's plugins/ folder into game/csgo/addons/counterstrikesharp/
-          Requires Metamod:Source 1467+ and CounterStrikeSharp with-runtime.
-          Switch rulesets in game with !mode standard | !mode infected
-          "@ | Set-Content stage/INSTALL.txt
-          Compress-Archive -Path stage/* -DestinationPath "Sleeper-${{ steps.ver.outputs.value }}.zip"
+        _host.AddCommand("whoami", "Are you the mole?", CmdWhoAmI);
+        _host.AddCommand("board", "Mole leaderboard.", (p, i) => PrintBoardTo(p));
+        _host.AddCommand("mode", "Show or set the ruleset. !mode infected", CmdMode);
+    }
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Sleeper-${{ steps.ver.outputs.value }}
-          path: "*.zip"
+    // ---------- mode ----------
 
-      - name: Commit build to dist
-        if: github.event_name != 'pull_request'
-        run: |
-          mkdir -p dist
-          cp "Sleeper-${{ steps.ver.outputs.value }}.zip" dist/
-          cp bin/Release/net10.0/Sleeper.dll dist/Sleeper.dll
-          printf '%s\n' "${{ steps.ver.outputs.value }}" > dist/VERSION
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f dist
-          if git diff --staged --quiet; then
-            echo "no changes to commit"
-            exit 0
-          fi
-          git commit -m "build: ${{ steps.ver.outputs.value }} [skip ci]"
-          git push
+    public void QueueMode(SleeperMode mode)
+    {
+        _pendingMode = mode;
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Ruleset queued: {Yellow}{mode.ToString().ToLower()}{Default}. Applies next round.");
+    }
 
-      - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: "*.zip"
-          generate_release_notes: true
+    private void CmdMode(CCSPlayerController p, CommandInfo info)
+    {
+        var arg = info.ArgCount > 1 ? info.GetArg(1).ToLowerInvariant() : null;
+
+        if (arg == null)
+        {
+            var suffix = _pendingMode.HasValue
+                ? $" (queued: {_pendingMode.Value.ToString().ToLowerInvariant()})"
+                : "";
+            info.ReplyToCommand($"Current ruleset: {_mode.ToString().ToLowerInvariant()}{suffix}");
+            info.ReplyToCommand("Use !mode standard or !mode infected");
+            return;
+        }
+
+        if (arg is not ("standard" or "infected"))
+        {
+            info.ReplyToCommand("Unknown ruleset. Use standard or infected.");
+            return;
+        }
+
+        var target = arg == "infected" ? SleeperMode.Infected : SleeperMode.Standard;
+        if (target == _mode && _pendingMode == null)
+        {
+            info.ReplyToCommand("Already on that ruleset.");
+            return;
+        }
+
+        _pendingMode = target;
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Ruleset queued: {Yellow}{arg}{Default}. Applies next round.");
+    }
+
+    // ---------- round flow ----------
+
+    private HookResult OnRoundStart(EventRoundStart e, GameEventInfo info)
+    {
+        if (_pendingMode.HasValue && _pendingMode.Value != _mode)
+        {
+            _mode = _pendingMode.Value;
+            _cfg.ApplyModePreset(_mode);
+            SleeperConfig.Save(_host.ModuleDirectory, _cfg);
+            _pendingMode = null;
+            Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Ruleset is now {Yellow}{_mode.ToString().ToLowerInvariant()}{Default}.");
+        }
+
+        _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
+        _defusing = false; _decoyLocked = false; _moleHasKit = false;
+        _infections = 0; _roundLive = true;
+        return HookResult.Continue;
+    }
+
+    private HookResult OnFreezeEnd(EventRoundFreezeEnd e, GameEventInfo info)
+    {
+        _host.AddTimer(_cfg.RevealDelay, AssignRoles);
+        if (_mode == SleeperMode.Infected && _cfg.IntelEnabled)
+            _host.AddTimer(_cfg.RevealDelay + _cfg.IntelDelay, SendIntel);
+        return HookResult.Continue;
+    }
+
+    private void AssignRoles()
+    {
+        if (!_roundLive) return;
+
+        var ts = Utilities.GetPlayers()
+            .Where(p => p.IsValid && p.TeamNum == 2 && Alive(p)
+                        && (_cfg.AllowBots || !p.IsBot))
+            .ToList();
+        if (ts.Count == 0) return;
+
+        var carried = _nextMole != null && _streak > 0 && _streak < _cfg.MaxStreak
+            ? ts.FirstOrDefault(p => p.Slot == _nextMole.Slot)
+            : null;
+
+        if (carried != null)
+        {
+            _mole = carried;
+        }
+        else
+        {
+            _streak = 0;
+            if (Random.Shared.NextDouble() < _cfg.NoMoleChance) return;
+            var pool = ts.Count > 1 ? ts.Where(p => p.SteamID != _lastMoleId).ToList() : ts;
+            if (pool.Count == 0) pool = ts;
+            _mole = pool[Random.Shared.Next(pool.Count)];
+        }
+
+        _lastMoleId = _mole.SteamID;
+        Gear(_mole);
+        if (_cfg.GiveKit)
+        {
+            _mole.GiveNamedItem("item_defuser");
+            _moleHasKit = true;
+        }
+
+        _mole.PrintToChat($" {Green}[SLEEPER]{Default} You are the {Red}MOLE{Default}. Hold {Yellow}E{Default} on the bomb.");
+        if (_streak > 0)
+        {
+            _mole.PrintToChat($" {Green}[SLEEPER]{Default} You survived. Streak: {_streak}.");
+            if (_streak >= 3) Server.PrintToChatAll(
+                $" {Green}[SLEEPER]{Default} {Yellow}{_mole.PlayerName}{Default} is on a {_streak}-round mole streak.");
+        }
+
+        if (!_cfg.DecoyEnabled || Random.Shared.NextDouble() > _cfg.DecoyChance) return;
+        var decoyPool = ts.Where(p => p.Slot != _mole.Slot).ToList();
+        if (decoyPool.Count == 0) return;
+
+        _decoy = decoyPool[Random.Shared.Next(decoyPool.Count)];
+        _decoy.PrintToChat($" {Orange}[DECOY]{Default} You are the {Orange}DECOY{Default}. " +
+                           $"Hold {Yellow}E{Default} on the bomb for {_cfg.DecoyCap:0}s — it looks identical but never finishes.");
+    }
+
+    // ---------- tick ----------
+
+    public void OnTick()
+    {
+        var now = Server.CurrentTime;
+        var delta = now - _lastTick;
+        _lastTick = now;
+        if (delta <= 0f || delta > 0.5f) delta = 0.05f;
+
+        if (!_roundLive) return;
+        var bomb = Utilities.FindAllEntitiesByDesignerName<CBaseEntity>("planted_c4").FirstOrDefault();
+
+        TickMole(delta, bomb);
+        if (_cfg.DecoyEnabled) TickDecoy(delta, bomb);
+    }
+
+    private void TickMole(float delta, CBaseEntity bomb)
+    {
+        if (_mole == null) { if (_defusing) ResetMole(); return; }
+        var pawn = P(_mole);
+        if (pawn == null || pawn.Health <= 0 || _mole.TeamNum != 2) { if (_defusing) ResetMole(); return; }
+        if (bomb == null) { if (_defusing) ResetMole(); return; }
+
+        var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Length();
+        if (dist > _cfg.Radius || (_mole.Buttons & PlayerButtons.Use) == 0)
+        {
+            if (_defusing)
+            {
+                ResetMole();
+                _mole.PrintToCenterHtml("<font color='#ff9800'>DEFUSE INTERRUPTED</font>");
+            }
+            return;
+        }
+
+        _defusing = true;
+        float needed = _moleHasKit ? _cfg.DefuseTimeWithKit : _cfg.DefuseTime;
+        _progress += delta;
+
+        int pct = (int)Math.Clamp(_progress / needed * 100, 0, 100);
+        _mole.PrintToCenterHtml(
+            $"<font color='#4caf50'>DEFUSING</font><br>" +
+            $"<font color='#4caf50'>{Bar(pct)}</font><br>" +
+            $"<font class='fontSize-s'>{_progress:0.0}s / {needed:0.0}s</font>");
+
+        if (_progress >= needed) CompleteDefuse();
+    }
+
+    private void TickDecoy(float delta, CBaseEntity bomb)
+    {
+        if (_decoy == null) return;
+        var pawn = P(_decoy);
+        if (pawn == null || pawn.Health <= 0 || _decoy.TeamNum != 2) return;
+        if (bomb == null) return;
+
+        var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Length();
+        bool engaged = dist <= _cfg.Radius && (_decoy.Buttons & PlayerButtons.Use) != 0;
+
+        if (!engaged) { _decoyLocked = false; return; }
+        if (_decoyLocked) return;
+
+        _decoyProgress += delta;
+
+        int pct = (int)Math.Clamp(_decoyProgress / _cfg.DecoyCap * 100, 0, 100);
+        _decoy.PrintToCenterHtml(
+            $"<font color='#ffb300'>DEFUSING?</font><br>" +
+            $"<font color='#ffb300'>{Bar(pct)}</font><br>" +
+            $"<font class='fontSize-s'>{_decoyProgress:0.0}s / {_cfg.DecoyCap:0.0}s</font>");
+
+        if (_decoyProgress < _cfg.DecoyCap) return;
+
+        _decoyProgress = 0;
+        _decoyLocked = true;
+        _decoy.PrintToCenterHtml("<font color='#ff5252'><b>FAILED</b></font><br><font class='fontSize-s'>You are the decoy.</font>");
+
+        foreach (var t in Utilities.GetPlayers().Where(p => p.TeamNum == 2))
+            t.PrintToChat($" {Orange}[DECOY]{Default} A defuse just failed. It was a decoy.");
+    }
+
+    private void CompleteDefuse()
+    {
+        _roundLive = false;
+        _defusing = false;
+        _progress = 0;
+
+        _mole.PrintToCenterHtml("<font color='#4caf50'><b>DEFUSED</b></font>");
+        Pay(_mole, _cfg.MoleReward);
+        _streak++;
+        Stat(_mole).Defuses++;
+
+        foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3))
+        {
+            Pay(ct, _cfg.CtHelperReward);
+            ct.PrintToChat($" {Green}[SLEEPER]{Default} The mole was {Yellow}{_mole.PlayerName}{Default}. You covered them.");
+        }
+
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} {Yellow}{_mole.PlayerName}{Default} was the mole and defused. " +
+                              $"{Red}Terrorists lose.{Default}");
+
+        _nextMole = _mole;
+        Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
+    }
+
+    // ---------- events ----------
+
+    private HookResult OnBombDefused(EventBombDefused e, GameEventInfo info)
+    {
+        if (Alive(_mole))
+        {
+            Pay(_mole, -_cfg.MoleFailPenalty);
+            Server.PrintToChatAll($" {Green}[SLEEPER]{Default} A CT beat the mole, {Yellow}{_mole.PlayerName}{Default}, to it.");
+        }
+        _roundLive = false;
+        return HookResult.Continue;
+    }
+
+    private HookResult OnBombExploded(EventBombExploded e, GameEventInfo info)
+    {
+        if (Alive(_mole))
+        {
+            Pay(_mole, -_cfg.MoleFailPenalty);
+            Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The mole was {Yellow}{_mole.PlayerName}{Default}. They failed.");
+        }
+        _roundLive = false;
+        return HookResult.Continue;
+    }
+
+    private HookResult OnPlayerDeath(EventPlayerDeath e, GameEventInfo info)
+    {
+        var victim = e.Userid;
+        if (victim == null) return HookResult.Continue;
+
+        if (_decoy != null && victim.Slot == _decoy.Slot) _decoy = null;
+
+        if (_cfg.RevealToSpectators && _mole != null)
+            victim.PrintToChat($" {Green}[SLEEPER]{Default} Spectating: the mole is {Yellow}{_mole.PlayerName}{Default}.");
+
+        if (_mole == null || victim.Slot != _mole.Slot) return HookResult.Continue;
+
+        var killer = e.Attacker;
+        Stat(_mole).Deaths++;
+        _streak = 0;
+        _moleHasKit = false;
+
+        if (killer != null && killer.TeamNum == 2 && killer.Slot != _mole.Slot)
+        {
+            Pay(killer, _cfg.HunterReward);
+            Stat(killer).Kills++;
+            killer.PrintToChat($" {Green}[SLEEPER]{Default} You found the mole. +${_cfg.HunterReward}");
+
+            if (_mode == SleeperMode.Infected && _cfg.InfectionEnabled && _infections < _cfg.MaxInfections)
+            {
+                _mole = null;
+                _host.AddTimer(0.4f, () =>
+                {
+                    if (!_roundLive || !Alive(killer) || killer.TeamNum != 2) return;
+                    _mole = killer;
+                    _infections++;
+                    Gear(killer);
+                    if (_cfg.GiveKit)
+                    {
+                        killer.GiveNamedItem("item_defuser");
+                        _moleHasKit = true;
+                    }
+                    killer.PrintToChat($" {Red}[INFECTED]{Default} The role is yours now. You are the mole.");
+                    Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The mole has passed to another T.");
+                });
+                return HookResult.Continue;
+            }
+        }
+
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The mole, {Yellow}{_mole.PlayerName}{Default}, is down. " +
+                              $"{LightBlue}CTs must defuse themselves.");
+        return HookResult.Continue;
+    }
+
+    private HookResult OnPlayerSpawn(EventPlayerSpawn e, GameEventInfo info)
+    {
+        var p = e.Userid;
+        if (p == null) return HookResult.Continue;
+        _host.AddTimer(0.2f, () =>
+        {
+            if (_mole != null && p.Slot == _mole.Slot) Gear(p);
+        });
+        return HookResult.Continue;
+    }
+
+    private HookResult OnRoundEnd(EventRoundEnd e, GameEventInfo info)
+    {
+        _roundLive = false;
+        _defusing = false;
+
+        if (_cfg.Persist && Alive(_mole)) _nextMole = _mole;
+        else _nextMole = null;
+
+        if (_cfg.Leaderboard) PrintBoard();
+        StartRevealCam();
+        return HookResult.Continue;
+    }
+
+    private HookResult OnDisconnect(EventPlayerDisconnect e, GameEventInfo info)
+    {
+        if (e.Userid == null) return HookResult.Continue;
+        if (_mole != null && e.Userid.Slot == _mole.Slot) _mole = null;
+        if (_nextMole != null && e.Userid.Slot == _nextMole.Slot) _nextMole = null;
+        if (_decoy != null && e.Userid.Slot == _decoy.Slot) _decoy = null;
+        return HookResult.Continue;
+    }
+
+    // ---------- reveal cam / intel ----------
+
+    private void StartRevealCam()
+    {
+        if (!_cfg.RevealCam || _mole == null) return;
+
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Mole cam: {Yellow}{_mole.PlayerName}{Default}.");
+
+        foreach (var p in Utilities.GetPlayers())
+        {
+            if (p.Slot == _mole.Slot) continue;
+            if (p.TeamNum != 1 && Alive(p)) continue;
+            Spectate(p, _mole);
+        }
+    }
+
+    private static void Spectate(CCSPlayerController viewer, CCSPlayerController target)
+    {
+        try
+        {
+            var name = target.PlayerName.Replace("\"", "");
+            viewer.ExecuteClientCommand($"spec_player \"{name}\"");
+        }
+        catch { }
+    }
+
+    private void SendIntel()
+    {
+        if (!_roundLive || P(_mole)?.AbsOrigin == null) return;
+        var origin = P(_mole).AbsOrigin!;
+
+        var sb = new StringBuilder("<b>INTEL</b><br><font class='fontSize-s'>");
+        foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3 && Alive(p)))
+        {
+            var d = P(ct)!.AbsOrigin! - origin;
+            sb.Append($"{ct.PlayerName}: {d.Length():0}u {Compass(MathF.Atan2(d.Y, d.X) * 180f / MathF.PI)}<br>");
+        }
+        sb.Append("</font>");
+        _mole.PrintToCenterHtml(sb.ToString());
+    }
+
+    private static string Compass(float deg)
+    {
+        string[] dirs = { "E", "NE", "N", "NW", "W", "SW", "S", "SE" };
+        int i = (int)MathF.Round((((deg % 360f) + 360f) % 360f) / 45f) % 8;
+        return dirs[i];
+    }
+
+    // ---------- commands ----------
+
+    private void CmdWhoAmI(CCSPlayerController p, CommandInfo info)
+    {
+        if (_mole != null && p.Slot == _mole.Slot) { info.ReplyToCommand("You are the MOLE."); return; }
+        if (_decoy != null && p.Slot == _decoy.Slot) { info.ReplyToCommand("You are the DECOY."); return; }
+        if (p.TeamNum != 2 && _mole != null) { info.ReplyToCommand($"The mole is {_mole.PlayerName}."); return; }
+        info.ReplyToCommand("You are not the mole.");
+    }
+
+    // ---------- helpers ----------
+
+    private static CCSPlayerPawn P(CCSPlayerController p)
+    {
+        try { return p?.Pawn?.Value as CCSPlayerPawn; }
+        catch { return null; }
+    }
+
+    private static bool Alive(CCSPlayerController p)
+    {
+        try { return (P(p)?.Health ?? 0) > 0; }
+        catch { return false; }
+    }
+
+    private static string Bar(int pct) => new string('█', pct / 5).PadRight(20, '░');
+
+    private void Gear(CCSPlayerController p)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(_cfg.MoleGloves)) p.GiveNamedItem(_cfg.MoleGloves);
+            if (!string.IsNullOrWhiteSpace(_cfg.MoleKnife)) p.GiveNamedItem(_cfg.MoleKnife);
+        }
+        catch { }
+    }
+
+    private void ResetMole() { _defusing = false; _progress = 0; }
+
+    private MoleStats Stat(CCSPlayerController p)
+    {
+        if (!_stats.TryGetValue(p.SteamID, out var s)) _stats[p.SteamID] = s = new MoleStats();
+        s.Name = p.PlayerName;
+        return s;
+    }
+
+    private void Pay(CCSPlayerController p, int amount)
+    {
+        if (p.InGameMoneyServices == null) return;
+        p.InGameMoneyServices.Account = Math.Max(0, p.InGameMoneyServices.Account + amount);
+        Utilities.SetStateChanged(p, "CCSPlayerController", "m_pInGameMoneyServices");
+    }
+
+    private void PrintBoard()
+    {
+        var top = _stats.Values.OrderByDescending(s => s.Score).Take(3).ToList();
+        if (top.Count == 0) return;
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Most Wanted:");
+        for (int i = 0; i < top.Count; i++)
+            Server.PrintToChatAll($"   {i + 1}. {top[i].Name} — {top[i].Defuses} defused / {top[i].Kills} found / {top[i].Deaths} lost");
+    }
+
+    private void PrintBoardTo(CCSPlayerController p)
+    {
+        var top = _stats.Values.OrderByDescending(s => s.Score).Take(5).ToList();
+        if (top.Count == 0) { p.PrintToChat("No mole stats yet."); return; }
+        for (int i = 0; i < top.Count; i++)
+            p.PrintToChat($"   {i + 1}. {top[i].Name} — {top[i].Score} pts");
+    }
+}
