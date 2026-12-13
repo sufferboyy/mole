@@ -210,31 +210,29 @@ public sealed class SleeperEngine
 
     private void TickMole(float delta, CBaseEntity bomb)
     {
-        if (_mole == null) { if (_defusing) ResetMole(); return; }
+        if (_mole == null) { if (_defusing) StopDefuse(""); return; }
         var pawn = P(_mole);
-        if (pawn == null || pawn.Health <= 0 || _mole.TeamNum != 2) { if (_defusing) ResetMole(); return; }
-        if (bomb == null) { if (_defusing) ResetMole(); return; }
+        if (pawn == null || pawn.Health <= 0 || _mole.TeamNum != 2) { if (_defusing) StopDefuse(""); return; }
+        if (bomb == null) { if (_defusing) StopDefuse(""); return; }
 
         var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Length();
         if (dist > _cfg.Radius || (_mole.Buttons & PlayerButtons.Use) == 0)
         {
-            if (_defusing)
-            {
-                ResetMole();
-                _mole.PrintToCenterHtml("<font color='#ff9800'>DEFUSE INTERRUPTED</font>");
-            }
+            if (_defusing) StopDefuse("<br><br><br><br><br><br><br><br><font color='#ff9800'>DEFUSE INTERRUPTED</font>");
             return;
         }
 
-        _defusing = true;
+        if (!_defusing)
+        {
+            _defusing = true;
+            Emit(_mole, "Player.Defuser.StartDefuse");
+        }
+
+        _moleHasKit = HasKit(_mole);
         float needed = _moleHasKit ? _cfg.DefuseTimeWithKit : _cfg.DefuseTime;
         _progress += delta;
 
-        int pct = (int)Math.Clamp(_progress / needed * 100, 0, 100);
-        _mole.PrintToCenterHtml(
-            $"<font color='#4caf50'>DEFUSING</font><br>" +
-            $"<font color='#4caf50'>{Bar(pct)}</font><br>" +
-            $"<font class='fontSize-s'>{_progress:0.0}s / {needed:0.0}s</font>");
+        _mole.PrintToCenterHtml(DefuseHud(_progress, needed, _moleHasKit ? "DEFUSING · KIT" : "DEFUSING", "#4ade80"));
 
         if (_progress >= needed) CompleteDefuse();
     }
@@ -253,18 +251,13 @@ public sealed class SleeperEngine
         if (_decoyLocked) return;
 
         _decoyProgress += delta;
-
-        int pct = (int)Math.Clamp(_decoyProgress / _cfg.DecoyCap * 100, 0, 100);
-        _decoy.PrintToCenterHtml(
-            $"<font color='#ffb300'>DEFUSING?</font><br>" +
-            $"<font color='#ffb300'>{Bar(pct)}</font><br>" +
-            $"<font class='fontSize-s'>{_decoyProgress:0.0}s / {_cfg.DecoyCap:0.0}s</font>");
+        _decoy.PrintToCenterHtml(DefuseHud(_decoyProgress, _cfg.DecoyCap, "DEFUSING?", "#ffb300"));
 
         if (_decoyProgress < _cfg.DecoyCap) return;
 
         _decoyProgress = 0;
         _decoyLocked = true;
-        _decoy.PrintToCenterHtml("<font color='#ff5252'><b>FAILED</b></font><br><font class='fontSize-s'>You are the decoy.</font>");
+        _decoy.PrintToCenterHtml("<br><br><br><br><br><br><br><br><font color='#ff5252'><b>FAILED</b></font><br><font class='fontSize-s'>You are the decoy.</font>");
 
         foreach (var t in Utilities.GetPlayers().Where(p => p.TeamNum == 2))
             t.PrintToChat($" {Orange}[DECOY]{Default} A defuse just failed. It was a decoy.");
@@ -276,24 +269,26 @@ public sealed class SleeperEngine
         _defusing = false;
         _progress = 0;
 
-        _mole.PrintToCenterHtml("<font color='#4caf50'><b>DEFUSED</b></font>");
+        Emit(_mole, "Player.Defuser.DefuseSuccess");
         Pay(_mole, _cfg.MoleReward);
         _streak++;
         Stat(_mole).Defuses++;
 
         foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3))
-        {
             Pay(ct, _cfg.CtHelperReward);
-            ct.PrintToChat($" {Green}[SLEEPER]{Default} The mole was {Yellow}{_mole.PlayerName}{Default}. You covered them.");
+
+        var banner = "<br><br><br><span style='background-color:#329357;'>" +
+                     "<font color='#ffffff' class='fontSize-xl'><b>&nbsp;&nbsp;MOLE WINS&nbsp;&nbsp;</b></font></span>";
+        foreach (var p in Utilities.GetPlayers())
+        {
+            try { p.PrintToCenterHtml(banner); } catch { }
         }
 
-        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} {Yellow}{_mole.PlayerName}{Default} was the mole and defused. " +
-                              $"{Red}Terrorists lose.{Default}");
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} {White}MOLE WINS{Default} — the bomb was defused.");
 
         _nextMole = _mole;
         Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
     }
-
     // ---------- events ----------
 
     private HookResult OnBombDefused(EventBombDefused e, GameEventInfo info)
@@ -480,7 +475,16 @@ public sealed class SleeperEngine
         return (P(p)?.Health ?? 0) > 0;
     }
 
-    private static string Bar(int pct) => new string('█', pct / 5).PadRight(20, '░');
+    private static string Bar(int pct) => new string('█', pct / 4).PadRight(25, '░');
+
+    private static string DefuseHud(float progress, float needed, string label, string color)
+    {
+        int pct = (int)Math.Clamp(progress / needed * 100, 0, 100);
+        return "<br><br><br><br><br><br><br><br>" +
+               $"<font class='fontSize-m'>{label}</font><br>" +
+               $"<font color='{color}'>{Bar(pct)}</font><br>" +
+               $"<font class='fontSize-s' color='#cccccc'>{progress:0.0}s / {needed:0.0}s</font>";
+    }
 
     private void Gear(CCSPlayerController p)
     {
@@ -492,7 +496,31 @@ public sealed class SleeperEngine
         catch { }
     }
 
-    private void ResetMole() { _defusing = false; _progress = 0; }
+    private void StopDefuse(string hud)
+    {
+        _defusing = false;
+        _progress = 0;
+        if (_mole != null) Emit(_mole, "Player.Defuser.DefuseStopped");
+        if (!string.IsNullOrEmpty(hud) && _mole != null) _mole.PrintToCenterHtml(hud);
+    }
+
+    private static void Emit(CCSPlayerController p, string sound)
+    {
+        try { p.EmitSound(sound); } catch { }
+    }
+
+    private static bool HasKit(CCSPlayerController p)
+    {
+        try
+        {
+            var pawn = P(p);
+            if (pawn?.WeaponServices == null) return false;
+            foreach (var w in pawn.WeaponServices.MyWeapons)
+                if (w?.Value?.DesignerName == "item_defuser") return true;
+        }
+        catch { }
+        return false;
+    }
 
     private MoleStats Stat(CCSPlayerController p)
     {
