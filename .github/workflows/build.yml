@@ -1,0 +1,91 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["dist/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "value=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=0.0.0-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check tag matches csproj
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          V=$(grep -oP '(?<=<Version>)[^<]+' Sleeper.csproj)
+          if [[ "$V" != "${GITHUB_REF#refs/tags/v}" ]]; then
+            echo "Tag ${GITHUB_REF#refs/tags/v} does not match csproj version $V"
+            exit 1
+          fi
+
+      - name: Build
+        run: dotnet build Sleeper.csproj -c Release -p:Version=${{ steps.ver.outputs.value }}
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage/plugins/Sleeper | Out-Null
+          Copy-Item bin/Release/net8.0/Sleeper.dll stage/plugins/Sleeper/
+          @"
+          Sleeper ${{ steps.ver.outputs.value }}
+          Extract this zip's plugins/ folder into game/csgo/addons/counterstrikesharp/
+          Requires Metamod:Source 1467+ and CounterStrikeSharp with-runtime.
+          Switch rulesets in game with !mode standard | !mode infected
+          "@ | Set-Content stage/INSTALL.txt
+          Compress-Archive -Path stage/* -DestinationPath "Sleeper-${{ steps.ver.outputs.value }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sleeper-${{ steps.ver.outputs.value }}
+          path: "*.zip"
+
+      - name: Commit build to dist
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p dist
+          cp "Sleeper-${{ steps.ver.outputs.value }}.zip" dist/
+          cp bin/Release/net8.0/Sleeper.dll dist/Sleeper.dll
+          printf '%s\n' "${{ steps.ver.outputs.value }}" > dist/VERSION
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f dist
+          if git diff --staged --quiet; then
+            echo "no changes to commit"
+            exit 0
+          fi
+          git commit -m "build: ${{ steps.ver.outputs.value }} [skip ci]"
+          git push
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: "*.zip"
+          generate_release_notes: true
