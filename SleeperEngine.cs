@@ -3,6 +3,7 @@ using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Entities.Constants;
 using CounterStrikeSharp.API.Modules.Utils;
+using System.Drawing;
 using System.Globalization;
 using System.Text;
 using static CounterStrikeSharp.API.Modules.Utils.ChatColors;
@@ -34,8 +35,7 @@ public sealed class SleeperEngine
     private readonly Dictionary<ulong, MoleStats> _stats = new();
 
     private bool _moleWonRound;
-    private CCSPlayerController _anonFace;
-    private string _anonOriginalName;
+    private readonly Dictionary<int, CPointWorldText> _winBanners = new();
     private readonly Dictionary<int, float> _duckCmdAt = new();
 
     public SleeperMode Mode => _mode;
@@ -56,10 +56,11 @@ public sealed class SleeperEngine
         _host.RegisterEventHandler<EventBombExploded>(OnBombExploded);
         _host.RegisterEventHandler<EventPlayerDeath>(OnPlayerDeath);
         _host.RegisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
-        _host.RegisterEventHandler<EventRoundEnd>(OnRoundEnd);
+        _host.RegisterEventHandler<EventRoundEnd>(OnRoundEnd, HookMode.Pre);
         _host.RegisterEventHandler<EventPlayerDisconnect>(OnDisconnect);
         _host.RegisterEventHandler<EventCsWinPanelRound>(OnWinPanel, HookMode.Pre);
         _host.RegisterEventHandler<EventRoundMvp>(OnRoundMvp, HookMode.Pre);
+        _host.RegisterListener<Listeners.CheckTransmit>(OnCheckTransmit);
 
         _host.AddCommand("whoami", "Are you the mole?", CmdWhoAmI);
         _host.AddCommand("board", "Mole leaderboard.", (p, i) => PrintBoardTo(p));
@@ -109,7 +110,7 @@ public sealed class SleeperEngine
 
     private HookResult OnRoundStart(EventRoundStart e, GameEventInfo info)
     {
-        RestoreAnonName();
+        ClearWinBanners();
 
         if (_pendingMode.HasValue && _pendingMode.Value != _mode)
         {
@@ -123,8 +124,6 @@ public sealed class SleeperEngine
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _moleWonRound = false;
-        _anonFace = null;
-        _anonOriginalName = null;
         _infections = 0; _assignTries = 0; _roundLive = true;
 
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
@@ -203,7 +202,7 @@ public sealed class SleeperEngine
 
         if (_moleWonRound)
         {
-            DrawMoleWinPanel();
+            UpdateWinBanners();
             return;
         }
 
@@ -294,56 +293,143 @@ public sealed class SleeperEngine
         foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3))
             Pay(ct, _cfg.CtHelperReward);
 
-        AnonMvp();
         _nextMole = _mole;
+        _moleWonRound = true;
 
-        _moleWonRound = true;   // suppresses stock panel & renders custom green MOLE WINS panel
-
+        SpawnWinBanners();
         Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
     }
 
-    private void AnonMvp()
+    // ---------- top-center MOLE WINS world-text banner ----------
+
+    private void SpawnWinBanners()
     {
-        try
+        ClearWinBanners();
+
+        foreach (var p in Utilities.GetPlayers())
         {
-            var ts = Utilities.GetPlayers().Where(p => p.TeamNum == 2 && p.Slot != _mole.Slot).ToList();
-            var face = ts.Count > 0 ? ts[Random.Shared.Next(ts.Count)] : _mole;
-            if (face == null || !face.IsValid) return;
+            if (p == null || !p.IsValid || p.IsBot) continue;
 
-            _anonFace = face;
-            _anonOriginalName = face.PlayerName;
-            SetPlayerName(face, "Unidentified Mole");
+            var wt = Utilities.CreateEntityByName<CPointWorldText>("point_worldtext");
+            if (wt == null) continue;
 
-            if (face.Slot != _mole.Slot)
+            wt.MessageText = "»   MOLE WINS   «\nThe mole defused the bomb.";
+            wt.Enabled = true;
+            wt.Fullbright = true;
+            wt.Color = Color.FromArgb(255, 92, 224, 117);
+            wt.FontSize = 110f;
+            wt.WorldUnitsPerPx = 0.032f;
+            wt.JustifyHorizontal = PointWorldTextJustifyHorizontal_t.POINT_WORLD_TEXT_JUSTIFY_HORIZONTAL_CENTER;
+            wt.JustifyVertical = PointWorldTextJustifyVertical_t.POINT_WORLD_TEXT_JUSTIFY_VERTICAL_CENTER;
+            wt.ReorientMode = PointWorldTextReorientMode_t.POINT_WORLD_TEXT_REORIENT_NONE;
+            wt.DrawBackground = true;
+            wt.BackgroundBorderWidth = 0.45f;
+            wt.BackgroundBorderHeight = 0.25f;
+            wt.DispatchSpawn();
+
+            _winBanners[p.Slot] = wt;
+        }
+
+        UpdateWinBanners();
+    }
+
+    private void UpdateWinBanners()
+    {
+        if (_winBanners.Count == 0) return;
+
+        foreach (var p in Utilities.GetPlayers())
+        {
+            if (p == null || !p.IsValid || !_winBanners.TryGetValue(p.Slot, out var wt) || !wt.IsValid)
+                continue;
+
+            if (!TryGetViewerCamera(p, out var eyePos, out var eyeAng))
+                continue;
+
+            float pitchRad = eyeAng.X * (MathF.PI / 180f);
+            float yawRad = eyeAng.Y * (MathF.PI / 180f);
+
+            float cp = MathF.Cos(pitchRad), sp = MathF.Sin(pitchRad);
+            float cy = MathF.Cos(yawRad), sy = MathF.Sin(yawRad);
+
+            var forward = new Vector(cp * cy, cp * sy, -sp);
+            var up = new Vector(sp * cy, sp * sy, cp);
+
+            const float dist = 50f;
+            const float upOffset = 16.5f;
+
+            var pos = new Vector(
+                eyePos.X + forward.X * dist + up.X * upOffset,
+                eyePos.Y + forward.Y * dist + up.Y * upOffset,
+                eyePos.Z + forward.Z * dist + up.Z * upOffset
+            );
+
+            var ang = new QAngle(0f, eyeAng.Y + 270f, eyeAng.X);
+            wt.Teleport(pos, ang, new Vector(0f, 0f, 0f));
+        }
+    }
+
+    private static bool TryGetViewerCamera(CCSPlayerController p, out Vector eyePos, out QAngle eyeAng)
+    {
+        eyePos = default!;
+        eyeAng = default!;
+
+        var pawn = P(p);
+        if (pawn != null && pawn.IsValid && pawn.Health > 0 && pawn.AbsOrigin != null)
+        {
+            var vo = pawn.ViewOffset;
+            eyePos = new Vector(pawn.AbsOrigin.X + vo.X, pawn.AbsOrigin.Y + vo.Y, pawn.AbsOrigin.Z + vo.Z);
+            eyeAng = pawn.EyeAngles;
+            return true;
+        }
+
+        var obs = p.ObserverPawn?.Value;
+        if (obs != null && obs.IsValid)
+        {
+            var target = obs.ObserverServices?.ObserverTarget?.Value as CCSPlayerPawn;
+            if (target != null && target.IsValid && target.AbsOrigin != null)
             {
-                face.MVPs += 1;
-                Utilities.SetStateChanged(face, "CCSPlayerController", "m_iMVPs");
+                var vo = target.ViewOffset;
+                eyePos = new Vector(target.AbsOrigin.X + vo.X, target.AbsOrigin.Y + vo.Y, target.AbsOrigin.Z + vo.Z);
+                eyeAng = target.EyeAngles;
+                return true;
+            }
 
-                if (_mole.MVPs > 0)
-                {
-                    _mole.MVPs -= 1;
-                    Utilities.SetStateChanged(_mole, "CCSPlayerController", "m_iMVPs");
-                }
+            if (obs.AbsOrigin != null)
+            {
+                var vo = obs.ViewOffset;
+                eyePos = new Vector(obs.AbsOrigin.X + vo.X, obs.AbsOrigin.Y + vo.Y, obs.AbsOrigin.Z + vo.Z);
+                eyeAng = obs.V_angle;
+                return true;
             }
         }
-        catch { }
+
+        return false;
     }
 
-    private static void SetPlayerName(CCSPlayerController p, string name)
+    private void ClearWinBanners()
     {
-        if (p == null || !p.IsValid || string.IsNullOrEmpty(name)) return;
-        try
+        foreach (var wt in _winBanners.Values)
         {
-            p.PlayerName = name;
-            Utilities.SetStateChanged(p, "CBasePlayerController", "m_iszPlayerName");
+            try { if (wt != null && wt.IsValid) wt.Remove(); } catch { }
         }
-        catch { }
+        _winBanners.Clear();
     }
 
-    private void RestoreAnonName()
+    private void OnCheckTransmit(CCheckTransmitInfoList infoList)
     {
-        if (_anonFace != null && _anonFace.IsValid && !string.IsNullOrEmpty(_anonOriginalName))
-            SetPlayerName(_anonFace, _anonOriginalName);
+        if (_winBanners.Count == 0) return;
+
+        foreach ((CCheckTransmitInfo info, CCSPlayerController? player) in infoList)
+        {
+            int viewerSlot = player != null && player.IsValid ? player.Slot : -1;
+            foreach (var kvp in _winBanners)
+            {
+                if (kvp.Key == viewerSlot) continue;
+                var wt = kvp.Value;
+                if (wt != null && wt.IsValid)
+                    info.TransmitEntities.Remove(wt);
+            }
+        }
     }
 
     // ---------- native defuse look + defuser movement lock ----------
@@ -416,7 +502,7 @@ public sealed class SleeperEngine
         try { Utilities.SetStateChanged(ent, cls, field); } catch { }
     }
 
-    // ---------- mole victory panel (replaces stock ROUND LOST panel) ----------
+    // ---------- stock round-end / MVP suppression on mole victory ----------
 
     private HookResult OnWinPanel(EventCsWinPanelRound e, GameEventInfo info)
     {
@@ -427,29 +513,9 @@ public sealed class SleeperEngine
 
     private HookResult OnRoundMvp(EventRoundMvp e, GameEventInfo info)
     {
-        if (!_moleWonRound || _anonFace == null || !_anonFace.IsValid) return HookResult.Continue;
-        try { e.Userid = _anonFace; } catch { }
-        return HookResult.Changed;
-    }
-
-    private static void DrawMoleWinPanel()
-    {
-        const string html =
-            "<span style='background-color:#1e4a2b;padding:8px 36px;'>" +
-                "<font color='#5ce075' class='fontSize-l'><b>&raquo; &nbsp; MOLE WINS &nbsp; &laquo;</b></font><br>" +
-                "<font color='#e6f5ea' class='fontSize-xs'>The mole defused the bomb.</font>" +
-            "</span><br>" +
-            "<span style='background-color:#266338;padding:6px 28px;'>" +
-                "<span style='background-color:#161d18;color:#ffffff;padding:3px 9px;margin-right:8px;'><b>?</b></span>" +
-                "<span style='background-color:#14381f;color:#9be8ad;padding:1px 4px;margin-right:5px;'><font class='fontSize-xs'>MVP</font></span>" +
-                "<font color='#ffffff' class='fontSize-s'><b>Unidentified Mole</b></font>" +
-            "</span>";
-
-        foreach (var p in Utilities.GetPlayers())
-        {
-            if (p != null && p.IsValid && !p.IsBot)
-                p.PrintToCenterHtml(html);
-        }
+        if (!_moleWonRound) return HookResult.Continue;
+        info.DontBroadcast = true;
+        return HookResult.Handled;
     }
 
     // ---------- events ----------
@@ -540,16 +606,26 @@ public sealed class SleeperEngine
 
         if (_cfg.Leaderboard) PrintBoard();
         StartRevealCam();
+
+        if (_moleWonRound)
+        {
+            info.DontBroadcast = true;
+            return HookResult.Handled;
+        }
+
         return HookResult.Continue;
     }
 
     private HookResult OnDisconnect(EventPlayerDisconnect e, GameEventInfo info)
     {
         if (e.Userid == null) return HookResult.Continue;
+        if (_winBanners.Remove(e.Userid.Slot, out var wt))
+        {
+            try { if (wt != null && wt.IsValid) wt.Remove(); } catch { }
+        }
         if (_mole != null && e.Userid.Slot == _mole.Slot) _mole = null;
         if (_nextMole != null && e.Userid.Slot == _nextMole.Slot) _nextMole = null;
         if (_decoy != null && e.Userid.Slot == _decoy.Slot) _decoy = null;
-        if (_anonFace != null && e.Userid.Slot == _anonFace.Slot) { _anonFace = null; _anonOriginalName = null; }
         return HookResult.Continue;
     }
 
@@ -559,11 +635,7 @@ public sealed class SleeperEngine
     {
         if (!_cfg.RevealCam || _mole == null) return;
 
-        var moleDisplayName = (_anonFace != null && _anonFace.Slot == _mole.Slot && !string.IsNullOrEmpty(_anonOriginalName))
-            ? _anonOriginalName
-            : _mole.PlayerName;
-
-        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Mole cam: {Yellow}{moleDisplayName}{Default}.");
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Mole cam: {Yellow}{_mole.PlayerName}{Default}.");
 
         foreach (var p in Utilities.GetPlayers())
         {
@@ -677,6 +749,7 @@ public sealed class SleeperEngine
         if (!string.IsNullOrEmpty(hud) && _mole != null) _mole.PrintToCenterHtml(hud);
     }
 
+    // Plays from the planted bomb so it sounds like a real defuse to everyone nearby.
     private static void EmitWorld(string sound)
     {
         try
