@@ -22,6 +22,7 @@ public sealed class SleeperEngine
     private ulong _lastMoleId;
     private int _streak;
     private int _infections;
+    private bool _moleHasKit;
     private float _progress;
     private float _decoyProgress;
     private bool _defusing;
@@ -109,7 +110,7 @@ public sealed class SleeperEngine
         }
 
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
-        _defusing = false; _decoyLocked = false;
+        _defusing = false; _decoyLocked = false; _moleHasKit = false;
         _infections = 0; _roundLive = true;
         return HookResult.Continue;
     }
@@ -151,6 +152,11 @@ public sealed class SleeperEngine
 
         _lastMoleId = _mole.SteamID;
         Gear(_mole);
+        if (_cfg.GiveKit)
+        {
+            _mole.GiveNamedItem("item_defuser");
+            _moleHasKit = true;
+        }
 
         _mole.PrintToChat($" {Green}[SLEEPER]{Default} You are the {Red}MOLE{Default}. Hold {Yellow}E{Default} on the bomb.");
         if (_streak > 0)
@@ -204,7 +210,7 @@ public sealed class SleeperEngine
         }
 
         _defusing = true;
-        float needed = HasKit(_mole) ? _cfg.DefuseTimeWithKit : _cfg.DefuseTime;
+        float needed = _moleHasKit ? _cfg.DefuseTimeWithKit : _cfg.DefuseTime;
         _progress += delta;
 
         int pct = (int)Math.Clamp(_progress / needed * 100, 0, 100);
@@ -310,6 +316,7 @@ public sealed class SleeperEngine
         var killer = e.Attacker;
         Stat(_mole).Deaths++;
         _streak = 0;
+        _moleHasKit = false;
 
         if (killer != null && killer.TeamNum == 2 && killer.Slot != _mole.Slot)
         {
@@ -326,7 +333,11 @@ public sealed class SleeperEngine
                     _mole = killer;
                     _infections++;
                     Gear(killer);
-                    if (_cfg.GiveKit) killer.GiveNamedItem("item_defuser");
+                    if (_cfg.GiveKit)
+                    {
+                        killer.GiveNamedItem("item_defuser");
+                        _moleHasKit = true;
+                    }
                     killer.PrintToChat($" {Red}[INFECTED]{Default} The role is yours now. You are the mole.");
                     Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The mole has passed to another T.");
                 });
@@ -377,8 +388,6 @@ public sealed class SleeperEngine
     private void StartRevealCam()
     {
         if (!_cfg.RevealCam || _mole == null) return;
-        var target = P(_mole);
-        if (target == null) return;
 
         Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Mole cam: {Yellow}{_mole.PlayerName}{Default}.");
 
@@ -386,18 +395,16 @@ public sealed class SleeperEngine
         {
             if (p.Slot == _mole.Slot) continue;
             if (p.TeamNum != 1 && Alive(p)) continue;
-            Spectate(p, target);
+            Spectate(p, _mole);
         }
     }
 
-    private static void Spectate(CCSPlayerController viewer, CCSPlayerPawn target)
+    private static void Spectate(CCSPlayerController viewer, CCSPlayerController target)
     {
         try
         {
-            var pawn = P(viewer);
-            if (pawn?.ObserverServices == null) return;
-            pawn.ObserverServices.ObserverTarget = target.Handle;
-            Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_pObserverServices");
+            var name = target.PlayerName.Replace("\"", "");
+            viewer.ExecuteClientCommand($"spec_player \"{name}\"");
         }
         catch { }
     }
@@ -438,7 +445,7 @@ public sealed class SleeperEngine
 
     private static CCSPlayerPawn P(CCSPlayerController p)
     {
-        try { return p?.Pawn?.Value; }
+        try { return p?.Pawn?.Value as CCSPlayerPawn; }
         catch { return null; }
     }
 
@@ -449,12 +456,6 @@ public sealed class SleeperEngine
     }
 
     private static string Bar(int pct) => new string('█', pct / 5).PadRight(20, '░');
-
-    private static bool HasKit(CCSPlayerController p)
-    {
-        try { return P(p)?.ItemServices?.HasDefuser ?? false; }
-        catch { return false; }
-    }
 
     private void Gear(CCSPlayerController p)
     {
