@@ -16,7 +16,8 @@ public class SleeperPlugin : BasePlugin
     {
         _engine = new SleeperEngine(this);
         _engine.Load();
+        RegisterListener<Listeners.OnTick>(_engine.OnTick);
     }
 
-    public override void OnTick() => _engine.OnTick();
+    
 }
