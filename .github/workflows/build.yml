@@ -25,7 +25,7 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: "10.0.x"
 
       - name: Resolve version
         id: ver
@@ -52,7 +52,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force stage/plugins/Sleeper | Out-Null
-          Copy-Item bin/Release/net8.0/Sleeper.dll stage/plugins/Sleeper/
+          Copy-Item bin/Release/net10.0/Sleeper.dll stage/plugins/Sleeper/
           @"
           Sleeper ${{ steps.ver.outputs.value }}
           Extract this zip's plugins/ folder into game/csgo/addons/counterstrikesharp/
@@ -71,7 +71,7 @@ jobs:
         run: |
           mkdir -p dist
           cp "Sleeper-${{ steps.ver.outputs.value }}.zip" dist/
-          cp bin/Release/net8.0/Sleeper.dll dist/Sleeper.dll
+          cp bin/Release/net10.0/Sleeper.dll dist/Sleeper.dll
           printf '%s\n' "${{ steps.ver.outputs.value }}" > dist/VERSION
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
