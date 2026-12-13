@@ -23,7 +23,6 @@ public sealed class SleeperEngine
     private int _streak;
     private int _infections;
     private int _assignTries;
-    private bool _moleHasKit;
     private float _progress;
     private float _decoyProgress;
     private bool _defusing;
@@ -111,7 +110,7 @@ public sealed class SleeperEngine
         }
 
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
-        _defusing = false; _decoyLocked = false; _moleHasKit = false;
+        _defusing = false; _decoyLocked = false;
         _infections = 0; _assignTries = 0; _roundLive = true;
 
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
@@ -135,8 +134,6 @@ public sealed class SleeperEngine
             .Where(p => p.TeamNum == 2 && (_cfg.AllowBots || !p.IsBot))
             .ToList();
 
-        Server.PrintToChatAll($"[DBG] ts={ts.Count}");
-
         if (ts.Count == 0)
         {
             if (++_assignTries <= 8) _host.AddTimer(1.0f, AssignRoles);
@@ -155,25 +152,14 @@ public sealed class SleeperEngine
         else
         {
             _streak = 0;
-            if (Random.Shared.NextDouble() < _cfg.NoMoleChance)
-            {
-                Server.PrintToChatAll("[DBG] no-mole roll");
-                return;
-            }
+            if (Random.Shared.NextDouble() < _cfg.NoMoleChance) return;
             var pool = ts.Count > 1 ? ts.Where(p => p.SteamID != _lastMoleId).ToList() : ts;
             if (pool.Count == 0) pool = ts;
             _mole = pool[Random.Shared.Next(pool.Count)];
         }
 
-        Server.PrintToChatAll($"[DBG] assigned {_mole.PlayerName}");
-
         _lastMoleId = _mole.SteamID;
         Gear(_mole);
-        if (_cfg.GiveKit)
-        {
-            _mole.GiveNamedItem("item_defuser");
-            _moleHasKit = true;
-        }
 
         _mole.PrintToChat($" {Green}[SLEEPER]{Default} You are the {Red}MOLE{Default}. Hold {Yellow}E{Default} on the bomb.");
         if (_streak > 0)
@@ -228,11 +214,10 @@ public sealed class SleeperEngine
             Emit(_mole, "Player.Defuser.StartDefuse");
         }
 
-        _moleHasKit = HasKit(_mole);
-        float needed = _moleHasKit ? _cfg.DefuseTimeWithKit : _cfg.DefuseTime;
+        float needed = _cfg.DefuseTime;
         _progress += delta;
 
-        _mole.PrintToCenterHtml(DefuseHud(_progress, needed, _moleHasKit ? "DEFUSING · KIT" : "DEFUSING", "#4ade80"));
+        _mole.PrintToCenterHtml(DefuseHud(_progress, needed, "DEFUSING", "#4ade80"));
 
         if (_progress >= needed) CompleteDefuse();
     }
@@ -277,18 +262,49 @@ public sealed class SleeperEngine
         foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3))
             Pay(ct, _cfg.CtHelperReward);
 
-        var banner = "<br><br><br><span style='background-color:#329357;'>" +
-                     "<font color='#ffffff' class='fontSize-xl'><b>&nbsp;&nbsp;MOLE WINS&nbsp;&nbsp;</b></font></span>";
-        foreach (var p in Utilities.GetPlayers())
+        AnonMvp();
+        _nextMole = _mole;
+
+        var banner = "<span style='display:block;margin-top:-130px;'>" +
+                     "<span style='background-color:#329357;'>" +
+                     "<font color='#ffffff' class='fontSize-xl'><b>&nbsp;&nbsp;MOLE WINS&nbsp;&nbsp;</b></font>" +
+                     "</span></span>";
+
+        for (int i = 0; i < 11; i++)
         {
-            try { p.PrintToCenterHtml(banner); } catch { }
+            var snap = banner;
+            _host.AddTimer(i * 0.5f, () =>
+            {
+                foreach (var p in Utilities.GetPlayers())
+                {
+                    try { p.PrintToCenterHtml(snap); } catch { }
+                }
+            });
         }
 
-        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} {White}MOLE WINS{Default} — the bomb was defused.");
-
-        _nextMole = _mole;
         Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
     }
+
+    private void AnonMvp()
+    {
+        try
+        {
+            var ts = Utilities.GetPlayers().Where(p => p.TeamNum == 2 && p.Slot != _mole.Slot).ToList();
+            if (ts.Count == 0) return;
+
+            var face = ts[Random.Shared.Next(ts.Count)];
+            face.MVPs += 1;
+            Utilities.SetStateChanged(face, "CCSPlayerController", "m_iMVPs");
+
+            if (_mole.MVPs > 0)
+            {
+                _mole.MVPs -= 1;
+                Utilities.SetStateChanged(_mole, "CCSPlayerController", "m_iMVPs");
+            }
+        }
+        catch { }
+    }
+
     // ---------- events ----------
 
     private HookResult OnBombDefused(EventBombDefused e, GameEventInfo info)
@@ -328,7 +344,6 @@ public sealed class SleeperEngine
         var killer = e.Attacker;
         Stat(_mole).Deaths++;
         _streak = 0;
-        _moleHasKit = false;
 
         if (killer != null && killer.TeamNum == 2 && killer.Slot != _mole.Slot)
         {
@@ -345,11 +360,6 @@ public sealed class SleeperEngine
                     _mole = killer;
                     _infections++;
                     Gear(killer);
-                    if (_cfg.GiveKit)
-                    {
-                        killer.GiveNamedItem("item_defuser");
-                        _moleHasKit = true;
-                    }
                     killer.PrintToChat($" {Red}[INFECTED]{Default} The role is yours now. You are the mole.");
                     Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The mole has passed to another T.");
                 });
@@ -475,15 +485,25 @@ public sealed class SleeperEngine
         return (P(p)?.Health ?? 0) > 0;
     }
 
-    private static string Bar(int pct) => new string('█', pct / 4).PadRight(25, '░');
+    private static string SegBar(int pct, string fill)
+    {
+        int filled = (int)Math.Round(pct / 5.0);
+        var sb = new StringBuilder();
+        for (int i = 0; i < 20; i++)
+        {
+            var c = i < filled ? fill : "#00000066";
+            sb.Append($"<span style='background-color:{c};width:9px;height:5px;margin-right:1px;'>&nbsp;</span>");
+        }
+        return sb.ToString();
+    }
 
     private static string DefuseHud(float progress, float needed, string label, string color)
     {
         int pct = (int)Math.Clamp(progress / needed * 100, 0, 100);
         return "<br><br><br><br><br><br><br><br>" +
-               $"<font class='fontSize-m'>{label}</font><br>" +
-               $"<font color='{color}'>{Bar(pct)}</font><br>" +
-               $"<font class='fontSize-s' color='#cccccc'>{progress:0.0}s / {needed:0.0}s</font>";
+               $"<font class='fontSize-s'>{label}</font><br>" +
+               SegBar(pct, color) + "<br>" +
+               $"<font class='fontSize-s' color='#b0b0b0'>{progress:0.0}s</font>";
     }
 
     private void Gear(CCSPlayerController p)
@@ -507,19 +527,6 @@ public sealed class SleeperEngine
     private static void Emit(CCSPlayerController p, string sound)
     {
         try { p.EmitSound(sound); } catch { }
-    }
-
-    private static bool HasKit(CCSPlayerController p)
-    {
-        try
-        {
-            var pawn = P(p);
-            if (pawn?.WeaponServices == null) return false;
-            foreach (var w in pawn.WeaponServices.MyWeapons)
-                if (w?.Value?.DesignerName == "item_defuser") return true;
-        }
-        catch { }
-        return false;
     }
 
     private MoleStats Stat(CCSPlayerController p)
