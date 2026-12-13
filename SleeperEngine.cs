@@ -112,11 +112,17 @@ public sealed class SleeperEngine
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _moleHasKit = false;
         _infections = 0; _roundLive = true;
+        Server.PrintToChatAll("[DBG] round start");
+        _host.AddTimer(_cfg.RevealDelay, AssignRoles);
+        if (_mode == SleeperMode.Infected && _cfg.IntelEnabled)
+            _host.AddTimer(_cfg.RevealDelay + _cfg.IntelDelay, SendIntel);
+        
         return HookResult.Continue;
     }
 
     private HookResult OnFreezeEnd(EventRoundFreezeEnd e, GameEventInfo info)
     {
+        Server.PrintToChatAll("[DBG] freeze end");
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
         if (_mode == SleeperMode.Infected && _cfg.IntelEnabled)
             _host.AddTimer(_cfg.RevealDelay + _cfg.IntelDelay, SendIntel);
@@ -125,12 +131,13 @@ public sealed class SleeperEngine
 
     private void AssignRoles()
     {
-        if (!_roundLive) return;
+        if (_mole != null || !_roundLive) return;
 
         var ts = Utilities.GetPlayers()
             .Where(p => p.IsValid && p.TeamNum == 2 && Alive(p)
                         && (_cfg.AllowBots || !p.IsBot))
             .ToList();
+        Server.PrintToChatAll($"[DBG] live={_roundLive} ts={ts.Count} bots={ts.Count(x => x.IsBot)} last={_lastMoleId}");
         if (ts.Count == 0) return;
 
         var carried = _nextMole != null && _streak > 0 && _streak < _cfg.MaxStreak
