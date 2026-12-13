@@ -35,6 +35,7 @@ public sealed class SleeperEngine
 
     private bool _moleWonRound;
     private CCSPlayerController _anonFace;
+    private string _anonOriginalName;
     private readonly Dictionary<int, float> _duckCmdAt = new();
 
     public SleeperMode Mode => _mode;
@@ -108,6 +109,8 @@ public sealed class SleeperEngine
 
     private HookResult OnRoundStart(EventRoundStart e, GameEventInfo info)
     {
+        RestoreAnonName();
+
         if (_pendingMode.HasValue && _pendingMode.Value != _mode)
         {
             _mode = _pendingMode.Value;
@@ -121,6 +124,7 @@ public sealed class SleeperEngine
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _moleWonRound = false;
         _anonFace = null;
+        _anonOriginalName = null;
         _infections = 0; _assignTries = 0; _roundLive = true;
 
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
@@ -196,6 +200,12 @@ public sealed class SleeperEngine
         var delta = now - _lastTick;
         _lastTick = now;
         if (delta <= 0f || delta > 0.5f) delta = 0.05f;
+
+        if (_moleWonRound)
+        {
+            DrawMoleWinPanel();
+            return;
+        }
 
         if (!_roundLive) return;
         var bomb = Utilities.FindAllEntitiesByDesignerName<CBaseEntity>("planted_c4").FirstOrDefault();
@@ -287,7 +297,7 @@ public sealed class SleeperEngine
         AnonMvp();
         _nextMole = _mole;
 
-        _moleWonRound = true;   // the win-panel / MVP hooks below key off this
+        _moleWonRound = true;   // suppresses stock panel & renders custom green MOLE WINS panel
 
         Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
     }
@@ -297,26 +307,47 @@ public sealed class SleeperEngine
         try
         {
             var ts = Utilities.GetPlayers().Where(p => p.TeamNum == 2 && p.Slot != _mole.Slot).ToList();
-            if (ts.Count == 0) return;
+            var face = ts.Count > 0 ? ts[Random.Shared.Next(ts.Count)] : _mole;
+            if (face == null || !face.IsValid) return;
 
-            var face = ts[Random.Shared.Next(ts.Count)];
             _anonFace = face;
-            face.MVPs += 1;
-            Utilities.SetStateChanged(face, "CCSPlayerController", "m_iMVPs");
+            _anonOriginalName = face.PlayerName;
+            SetPlayerName(face, "Unidentified Mole");
 
-            if (_mole.MVPs > 0)
+            if (face.Slot != _mole.Slot)
             {
-                _mole.MVPs -= 1;
-                Utilities.SetStateChanged(_mole, "CCSPlayerController", "m_iMVPs");
+                face.MVPs += 1;
+                Utilities.SetStateChanged(face, "CCSPlayerController", "m_iMVPs");
+
+                if (_mole.MVPs > 0)
+                {
+                    _mole.MVPs -= 1;
+                    Utilities.SetStateChanged(_mole, "CCSPlayerController", "m_iMVPs");
+                }
             }
         }
         catch { }
     }
 
+    private static void SetPlayerName(CCSPlayerController p, string name)
+    {
+        if (p == null || !p.IsValid || string.IsNullOrEmpty(name)) return;
+        try
+        {
+            p.PlayerName = name;
+            Utilities.SetStateChanged(p, "CBasePlayerController", "m_iszPlayerName");
+        }
+        catch { }
+    }
+
+    private void RestoreAnonName()
+    {
+        if (_anonFace != null && _anonFace.IsValid && !string.IsNullOrEmpty(_anonOriginalName))
+            SetPlayerName(_anonFace, _anonOriginalName);
+    }
+
     // ---------- native defuse look + defuser movement lock ----------
 
-    // Drives the same progress bar a CT sees (pawn-side progress bar + defusing flag).
-    // The bar length is a whole number of seconds, so DefuseTime is rounded for display only.
     private static void BeginDefuseBar(CCSPlayerPawn pawn, float seconds)
     {
         if (pawn == null) return;
@@ -332,10 +363,6 @@ public sealed class SleeperEngine
         catch { }
     }
 
-    // Runs every tick while defusing.
-    // Crouch: the CLIENT is told to hold +duck, so its own usercmds carry the crouch and the
-    // animation stays smooth (writing server-side button bits fights the real input = stutter).
-    // Freeze: velocity modifier 0 -> no walking, no per-tick teleport.
     private void HoldLikeDefuser(CCSPlayerController who, CCSPlayerPawn pawn)
     {
         if (pawn == null || who == null) return;
@@ -389,25 +416,40 @@ public sealed class SleeperEngine
         try { Utilities.SetStateChanged(ent, cls, field); } catch { }
     }
 
-    // ---------- stock round-end panel (edited, not replaced) ----------
-    //
-    // The "ROUND WON / LOST" title, its colours, and the MVP card layout are drawn by the game client.
-    // The server can only change the data that feeds them, which is what these two hooks do.
+    // ---------- mole victory panel (replaces stock ROUND LOST panel) ----------
 
-    // Subtitle line under the title (normally a fun fact such as "X drew first blood...").
     private HookResult OnWinPanel(EventCsWinPanelRound e, GameEventInfo info)
     {
         if (!_moleWonRound) return HookResult.Continue;
-        try { e.FunfactToken = "MOLE WINS - the mole defused the bomb."; } catch { }
-        return HookResult.Changed;
+        info.DontBroadcast = true;
+        return HookResult.Handled;
     }
 
-    // MVP card: show the anonymous Terrorist picked for the scoreboard star instead of the real MVP.
     private HookResult OnRoundMvp(EventRoundMvp e, GameEventInfo info)
     {
         if (!_moleWonRound || _anonFace == null || !_anonFace.IsValid) return HookResult.Continue;
         try { e.Userid = _anonFace; } catch { }
         return HookResult.Changed;
+    }
+
+    private static void DrawMoleWinPanel()
+    {
+        const string html =
+            "<span style='background-color:#1e4a2b;padding:8px 36px;'>" +
+                "<font color='#5ce075' class='fontSize-l'><b>&raquo; &nbsp; MOLE WINS &nbsp; &laquo;</b></font><br>" +
+                "<font color='#e6f5ea' class='fontSize-xs'>The mole defused the bomb.</font>" +
+            "</span><br>" +
+            "<span style='background-color:#266338;padding:6px 28px;'>" +
+                "<span style='background-color:#161d18;color:#ffffff;padding:3px 9px;margin-right:8px;'><b>?</b></span>" +
+                "<span style='background-color:#14381f;color:#9be8ad;padding:1px 4px;margin-right:5px;'><font class='fontSize-xs'>MVP</font></span>" +
+                "<font color='#ffffff' class='fontSize-s'><b>Unidentified Mole</b></font>" +
+            "</span>";
+
+        foreach (var p in Utilities.GetPlayers())
+        {
+            if (p != null && p.IsValid && !p.IsBot)
+                p.PrintToCenterHtml(html);
+        }
     }
 
     // ---------- events ----------
@@ -507,6 +549,7 @@ public sealed class SleeperEngine
         if (_mole != null && e.Userid.Slot == _mole.Slot) _mole = null;
         if (_nextMole != null && e.Userid.Slot == _nextMole.Slot) _nextMole = null;
         if (_decoy != null && e.Userid.Slot == _decoy.Slot) _decoy = null;
+        if (_anonFace != null && e.Userid.Slot == _anonFace.Slot) { _anonFace = null; _anonOriginalName = null; }
         return HookResult.Continue;
     }
 
@@ -516,7 +559,11 @@ public sealed class SleeperEngine
     {
         if (!_cfg.RevealCam || _mole == null) return;
 
-        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Mole cam: {Yellow}{_mole.PlayerName}{Default}.");
+        var moleDisplayName = (_anonFace != null && _anonFace.Slot == _mole.Slot && !string.IsNullOrEmpty(_anonOriginalName))
+            ? _anonOriginalName
+            : _mole.PlayerName;
+
+        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Mole cam: {Yellow}{moleDisplayName}{Default}.");
 
         foreach (var p in Utilities.GetPlayers())
         {
@@ -630,7 +677,6 @@ public sealed class SleeperEngine
         if (!string.IsNullOrEmpty(hud) && _mole != null) _mole.PrintToCenterHtml(hud);
     }
 
-    // Plays from the planted bomb so it sounds like a real defuse to everyone nearby.
     private static void EmitWorld(string sound)
     {
         try
