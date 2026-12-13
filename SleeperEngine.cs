@@ -214,10 +214,12 @@ public sealed class SleeperEngine
             Emit(_mole, "Player.Defuser.StartDefuse");
         }
 
+        Pin(_mole);
+
         float needed = _cfg.DefuseTime;
         _progress += delta;
 
-        _mole.PrintToCenterHtml(DefuseHud(_progress, needed, "DEFUSING", "#4ade80"));
+        _mole.PrintToCenterHtml(DefuseHud(_progress, needed));
 
         if (_progress >= needed) CompleteDefuse();
     }
@@ -235,14 +237,15 @@ public sealed class SleeperEngine
         if (!engaged) { _decoyLocked = false; return; }
         if (_decoyLocked) return;
 
+        Pin(_decoy);
         _decoyProgress += delta;
-        _decoy.PrintToCenterHtml(DefuseHud(_decoyProgress, _cfg.DecoyCap, "DEFUSING?", "#ffb300"));
+        _decoy.PrintToCenterHtml(DefuseHud(_decoyProgress, _cfg.DecoyCap));
 
         if (_decoyProgress < _cfg.DecoyCap) return;
 
         _decoyProgress = 0;
         _decoyLocked = true;
-        _decoy.PrintToCenterHtml("<br><br><br><br><br><br><br><br><font color='#ff5252'><b>FAILED</b></font><br><font class='fontSize-s'>You are the decoy.</font>");
+        _decoy.PrintToCenterHtml("<br><br><br><br><br><br><br><br><font color='#ff5252'><b>DEFUSE FAILED</b></font><br><font class='fontSize-s'>You are the decoy.</font>");
 
         foreach (var t in Utilities.GetPlayers().Where(p => p.TeamNum == 2))
             t.PrintToChat($" {Orange}[DECOY]{Default} A defuse just failed. It was a decoy.");
@@ -253,6 +256,7 @@ public sealed class SleeperEngine
         _roundLive = false;
         _defusing = false;
         _progress = 0;
+        Unpin(_mole);
 
         Emit(_mole, "Player.Defuser.DefuseSuccess");
         Pay(_mole, _cfg.MoleReward);
@@ -265,24 +269,25 @@ public sealed class SleeperEngine
         AnonMvp();
         _nextMole = _mole;
 
-        var banner = "<span style='display:block;margin-top:-130px;'>" +
-                     "<span style='background-color:#329357;'>" +
-                     "<font color='#ffffff' class='fontSize-xl'><b>&nbsp;&nbsp;MOLE WINS&nbsp;&nbsp;</b></font>" +
-                     "</span></span>";
+        var banner =
+            "<div style='display:flex;justify-content:center;margin-top:-200px;'>" +
+              "<div style='background-color:#329357;padding:14px 56px;'>" +
+                "<font color='#ffffff' class='fontSize-xl'><b>MOLE WINS</b></font>" +
+              "</div>" +
+            "</div>";
 
-        for (int i = 0; i < 11; i++)
-        {
-            var snap = banner;
-            _host.AddTimer(i * 0.5f, () =>
-            {
-                foreach (var p in Utilities.GetPlayers())
-                {
-                    try { p.PrintToCenterHtml(snap); } catch { }
-                }
-            });
-        }
+        ShowBanner(banner);
+        _host.AddTimer(2.6f, () => ShowBanner(banner));
 
         Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
+    }
+
+    private void ShowBanner(string banner)
+    {
+        foreach (var p in Utilities.GetPlayers())
+        {
+            try { p.PrintToCenterHtml(banner); } catch { }
+        }
     }
 
     private void AnonMvp()
@@ -485,25 +490,48 @@ public sealed class SleeperEngine
         return (P(p)?.Health ?? 0) > 0;
     }
 
-    private static string SegBar(int pct, string fill)
+    private static void Pin(CCSPlayerController p)
     {
-        int filled = (int)Math.Round(pct / 5.0);
-        var sb = new StringBuilder();
-        for (int i = 0; i < 20; i++)
+        try
         {
-            var c = i < filled ? fill : "#00000066";
-            sb.Append($"<span style='background-color:{c};width:9px;height:5px;margin-right:1px;'>&nbsp;</span>");
+            var pawn = P(p);
+            if (pawn == null) return;
+            pawn.AbsVelocity = new Vector(0f, 0f, 0f);
+            pawn.Ducking = true;
+            Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_bDucking");
         }
-        return sb.ToString();
+        catch { }
     }
 
-    private static string DefuseHud(float progress, float needed, string label, string color)
+    private static void Unpin(CCSPlayerController p)
+    {
+        try
+        {
+            var pawn = P(p);
+            if (pawn == null) return;
+            pawn.Ducking = false;
+            Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_bDucking");
+        }
+        catch { }
+    }
+
+    private static string DefuseHud(float progress, float needed)
     {
         int pct = (int)Math.Clamp(progress / needed * 100, 0, 100);
+        var ts = TimeSpan.FromSeconds(Math.Max(0, needed - progress));
+        string clock = $"00:{ts.Seconds:00}.{ts.Milliseconds:000}";
+
         return "<br><br><br><br><br><br><br><br>" +
-               $"<font class='fontSize-s'>{label}</font><br>" +
-               SegBar(pct, color) + "<br>" +
-               $"<font class='fontSize-s' color='#b0b0b0'>{progress:0.0}s</font>";
+            "<div style='display:flex;align-items:center;background-color:#1c1c1cdd;border-top:3px solid #e8b53a;padding:12px 18px;width:470px;'>" +
+              "<div style='width:44px;height:44px;border-radius:50%;border:3px solid #e8b53a;margin-right:14px;overflow:hidden;position:relative;flex-shrink:0;'>" +
+                $"<div style='position:absolute;left:0;bottom:0;width:100%;height:{pct}%;background-color:#e8b53a66;'></div>" +
+                "<div style='position:absolute;left:0;top:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;'>" +
+                  "<font color='#ffffff' class='fontSize-m'>✂</font>" +
+                "</div>" +
+              "</div>" +
+              "<div style='flex:1;'><font color='#ffffff' class='fontSize-m'><b>You are defusing the bomb.</b></font></div>" +
+              $"<div><font color='#ffffff' class='fontSize-m'>{clock}</font></div>" +
+            "</div>";
     }
 
     private void Gear(CCSPlayerController p)
@@ -520,7 +548,11 @@ public sealed class SleeperEngine
     {
         _defusing = false;
         _progress = 0;
-        if (_mole != null) Emit(_mole, "Player.Defuser.DefuseStopped");
+        if (_mole != null)
+        {
+            Emit(_mole, "Player.Defuser.DefuseStopped");
+            Unpin(_mole);
+        }
         if (!string.IsNullOrEmpty(hud) && _mole != null) _mole.PrintToCenterHtml(hud);
     }
 
