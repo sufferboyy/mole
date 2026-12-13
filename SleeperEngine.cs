@@ -139,6 +139,7 @@ public sealed class SleeperEngine
             .ToList();
         Server.PrintToChatAll($"[DBG] live={_roundLive} ts={ts.Count} bots={ts.Count(x => x.IsBot)} last={_lastMoleId}");
         if (ts.Count == 0) return;
+        Server.PrintToChatAll($"[DBG] ts={ts.Count} chance={_cfg.NoMoleChance} streak={_streak} next={_nextMole?.PlayerName ?? "null"}");
 
         var carried = _nextMole != null && _streak > 0 && _streak < _cfg.MaxStreak
             ? ts.FirstOrDefault(p => p.Slot == _nextMole.Slot)
@@ -151,10 +152,15 @@ public sealed class SleeperEngine
         else
         {
             _streak = 0;
-            if (Random.Shared.NextDouble() < _cfg.NoMoleChance) return;
+            if (Random.Shared.NextDouble() < _cfg.NoMoleChance)
+            {
+                Server.PrintToChatAll("[DBG] NO-MOLE ROLL FIRED");
+                return;
+            }
             var pool = ts.Count > 1 ? ts.Where(p => p.SteamID != _lastMoleId).ToList() : ts;
             if (pool.Count == 0) pool = ts;
             _mole = pool[Random.Shared.Next(pool.Count)];
+            Server.PrintToChatAll($"[DBG] ASSIGNED {_mole.PlayerName}");
         }
 
         _lastMoleId = _mole.SteamID;
