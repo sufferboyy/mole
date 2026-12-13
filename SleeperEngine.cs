@@ -27,9 +27,29 @@ public sealed class SleeperEngine
     private float _decoyProgress;
     private bool _defusing;
     private bool _decoyLocked;
+    private bool _decoyBarActive;
     private float _lastTick;
     private bool _roundLive;
     private readonly Dictionary<ulong, MoleStats> _stats = new();
+
+    // ---- round-end banner (point_worldtext) ----
+    private sealed class Banner
+    {
+        public CCSPlayerController Owner;
+        public CPointWorldText Plate;
+        public CPointWorldText Text;
+    }
+    private readonly List<Banner> _banners = new();
+    private float _bannerUntil;
+    private string _bannerFallbackHtml = "";
+    private bool _moleWonRound;
+
+    // Tuning knobs. If the banner is too big/small, change these.
+    private const float BannerDistance = 70f;      // units in front of the eyes
+    private const float BannerEyeHeight = 62f;     // eye height above origin
+    private const float BannerFontSize = 90f;      // text size
+    private const float BannerUnitsPerPx = 0.2f;   // world scale of the text
+    private const int   BannerPlateChars = 12;     // width of the green plate (in block chars)
 
     public SleeperMode Mode => _mode;
     public SleeperMode? PendingMode => _pendingMode;
@@ -51,6 +71,8 @@ public sealed class SleeperEngine
         _host.RegisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
         _host.RegisterEventHandler<EventRoundEnd>(OnRoundEnd);
         _host.RegisterEventHandler<EventPlayerDisconnect>(OnDisconnect);
+        _host.RegisterEventHandler<EventCsWinPanelRound>(OnWinPanel, HookMode.Pre);
+        _host.RegisterListener<Listeners.CheckTransmit>(OnCheckTransmit);
 
         _host.AddCommand("whoami", "Are you the mole?", CmdWhoAmI);
         _host.AddCommand("board", "Mole leaderboard.", (p, i) => PrintBoardTo(p));
@@ -110,7 +132,9 @@ public sealed class SleeperEngine
         }
 
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
-        _defusing = false; _decoyLocked = false;
+        _defusing = false; _decoyLocked = false; _decoyBarActive = false;
+        _moleWonRound = false;
+        ClearBanners();
         _infections = 0; _assignTries = 0; _roundLive = true;
 
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
@@ -187,6 +211,8 @@ public sealed class SleeperEngine
         _lastTick = now;
         if (delta <= 0f || delta > 0.5f) delta = 0.05f;
 
+        TickBanners();
+
         if (!_roundLive) return;
         var bomb = Utilities.FindAllEntitiesByDesignerName<CBaseEntity>("planted_c4").FirstOrDefault();
 
@@ -212,14 +238,13 @@ public sealed class SleeperEngine
         {
             _defusing = true;
             Emit(_mole, "Player.Defuser.StartDefuse");
+            BeginDefuseBar(pawn, _cfg.DefuseTime);   // native CT defuse bar
         }
-
-        Pin(_mole);
 
         float needed = _cfg.DefuseTime;
         _progress += delta;
 
-        _mole.PrintToCenterHtml(DefuseHud(_progress, needed));
+        HoldLikeDefuser(pawn);                        // crouch + frozen in place
 
         if (_progress >= needed) CompleteDefuse();
     }
@@ -234,18 +259,27 @@ public sealed class SleeperEngine
         var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Length();
         bool engaged = dist <= _cfg.Radius && (_decoy.Buttons & PlayerButtons.Use) != 0;
 
-        if (!engaged) { _decoyLocked = false; return; }
+        if (!engaged)
+        {
+            if (_decoyBarActive) { ReleaseDefuser(pawn); _decoyBarActive = false; }
+            _decoyProgress = 0;
+            _decoyLocked = false;
+            return;
+        }
         if (_decoyLocked) return;
 
-        Pin(_decoy);
+        // identical to the real thing: same native bar, same crouch/freeze
+        if (!_decoyBarActive) { BeginDefuseBar(pawn, _cfg.DecoyCap); _decoyBarActive = true; }
+        HoldLikeDefuser(pawn);
         _decoyProgress += delta;
-        _decoy.PrintToCenterHtml(DefuseHud(_decoyProgress, _cfg.DecoyCap));
 
         if (_decoyProgress < _cfg.DecoyCap) return;
 
         _decoyProgress = 0;
         _decoyLocked = true;
-        _decoy.PrintToCenterHtml("<br><br><br><br><br><br><br><br><font color='#ff5252'><b>DEFUSE FAILED</b></font><br><font class='fontSize-s'>You are the decoy.</font>");
+        ReleaseDefuser(pawn);
+        _decoyBarActive = false;
+        _decoy.PrintToCenterHtml("<br><br><br><br><br><br><br><br><font color='#ff5252'><b>FAILED</b></font><br><font class='fontSize-s'>You are the decoy.</font>");
 
         foreach (var t in Utilities.GetPlayers().Where(p => p.TeamNum == 2))
             t.PrintToChat($" {Orange}[DECOY]{Default} A defuse just failed. It was a decoy.");
@@ -256,7 +290,7 @@ public sealed class SleeperEngine
         _roundLive = false;
         _defusing = false;
         _progress = 0;
-        Unpin(_mole);
+        ReleaseDefuser(P(_mole));
 
         Emit(_mole, "Player.Defuser.DefuseSuccess");
         Pay(_mole, _cfg.MoleReward);
@@ -269,25 +303,11 @@ public sealed class SleeperEngine
         AnonMvp();
         _nextMole = _mole;
 
-        var banner =
-            "<div style='display:flex;justify-content:center;margin-top:-200px;'>" +
-              "<div style='background-color:#329357;padding:14px 56px;'>" +
-                "<font color='#ffffff' class='fontSize-xl'><b>MOLE WINS</b></font>" +
-              "</div>" +
-            "</div>";
-
-        ShowBanner(banner);
-        _host.AddTimer(2.6f, () => ShowBanner(banner));
+        // hide the stock "round won/lost" panel and show ours instead
+        _moleWonRound = true;
+        ShowBanner("MOLE WINS", "#329357", "#ffffff", 5f);
 
         Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
-    }
-
-    private void ShowBanner(string banner)
-    {
-        foreach (var p in Utilities.GetPlayers())
-        {
-            try { p.PrintToCenterHtml(banner); } catch { }
-        }
     }
 
     private void AnonMvp()
@@ -308,6 +328,216 @@ public sealed class SleeperEngine
             }
         }
         catch { }
+    }
+
+    // ---------- native defuse look + defuser movement lock ----------
+
+    // Drives the same progress bar a CT sees (pawn-side progress bar + defusing flag).
+    // The bar length is a whole number of seconds, so DefuseTime is rounded for display.
+    private static void BeginDefuseBar(CCSPlayerPawn pawn, float seconds)
+    {
+        if (pawn == null) return;
+        try
+        {
+            pawn.ProgressBarDuration = Math.Max(1, (int)MathF.Round(seconds));
+            pawn.ProgressBarStartTime = Server.CurrentTime;
+            pawn.IsDefusing = true;
+            Dirty(pawn, "CCSPlayerPawnBase", "m_iProgressBarDuration");
+            Dirty(pawn, "CCSPlayerPawnBase", "m_flProgressBarStartTime");
+            Dirty(pawn, "CCSPlayerPawnBase", "m_bIsDefusing");
+        }
+        catch { }
+    }
+
+    // Runs every tick while defusing: forced crouch, no jumping, zero movement.
+    private static void HoldLikeDefuser(CCSPlayerPawn pawn)
+    {
+        if (pawn == null) return;
+        try
+        {
+            if (!pawn.IsDefusing)
+            {
+                pawn.IsDefusing = true;
+                Dirty(pawn, "CCSPlayerPawnBase", "m_bIsDefusing");
+            }
+
+            if (pawn.VelocityModifier != 0f)
+            {
+                pawn.VelocityModifier = 0f;
+                Dirty(pawn, "CCSPlayerPawn", "m_flVelocityModifier");
+            }
+
+            pawn.Teleport(null, null, new Vector(0, 0, 0));
+
+            var buttons = pawn.MovementServices?.Buttons;
+            if (buttons != null)
+            {
+                buttons.ButtonStates[0] |= (ulong)PlayerButtons.Duck;
+                buttons.ButtonStates[0] &= ~(ulong)PlayerButtons.Jump;
+            }
+        }
+        catch { }
+    }
+
+    private static void ReleaseDefuser(CCSPlayerPawn pawn)
+    {
+        if (pawn == null) return;
+        try
+        {
+            pawn.ProgressBarDuration = 0;
+            pawn.ProgressBarStartTime = 0f;
+            pawn.IsDefusing = false;
+            pawn.VelocityModifier = 1f;
+            Dirty(pawn, "CCSPlayerPawnBase", "m_iProgressBarDuration");
+            Dirty(pawn, "CCSPlayerPawnBase", "m_flProgressBarStartTime");
+            Dirty(pawn, "CCSPlayerPawnBase", "m_bIsDefusing");
+            Dirty(pawn, "CCSPlayerPawn", "m_flVelocityModifier");
+        }
+        catch { }
+    }
+
+    private static void Dirty(CBaseEntity ent, string cls, string field)
+    {
+        try { Utilities.SetStateChanged(ent, cls, field); } catch { }
+    }
+
+    // ---------- round-end banner ----------
+
+    // Native "round won/lost" panel is suppressed only on a mole win.
+    // If it still shows on your build, also hook EventRoundEnd (Pre) and set DontBroadcast there.
+    private HookResult OnWinPanel(EventCsWinPanelRound e, GameEventInfo info)
+    {
+        if (!_moleWonRound) return HookResult.Continue;
+        info.DontBroadcast = true;
+        return HookResult.Changed;
+    }
+
+    private void ShowBanner(string text, string bgHex, string fgHex, float seconds)
+    {
+        ClearBanners();
+        _bannerUntil = Server.CurrentTime + seconds;
+        _bannerFallbackHtml = $"<font color='{fgHex}' class='fontSize-xl'><b>{text}</b></font>";
+
+        var bg = ParseHex(bgHex);
+        var fg = ParseHex(fgHex);
+        var plateText = new string('\u2588', BannerPlateChars);
+
+        foreach (var p in Utilities.GetPlayers())
+        {
+            if (p == null || !p.IsValid || p.IsHLTV) continue;
+            if (!Alive(p) || P(p) == null) continue;
+
+            var plate = MakeText(plateText, BannerFontSize * 1.25f, bg);
+            var label = MakeText(text, BannerFontSize, fg);
+            if (plate == null || label == null) continue;
+
+            _banners.Add(new Banner { Owner = p, Plate = plate, Text = label });
+        }
+
+        TickBanners();
+    }
+
+    private static CPointWorldText MakeText(string msg, float fontSize, System.Drawing.Color color)
+    {
+        var t = Utilities.CreateEntityByName<CPointWorldText>("point_worldtext");
+        if (t == null) return null;
+
+        t.MessageText = msg;
+        t.Enabled = true;
+        t.Fullbright = true;
+        t.FontSize = fontSize;
+        t.Color = color;
+        t.WorldUnitsPerPx = BannerUnitsPerPx;
+        t.JustifyHorizontal = PointWorldTextJustifyHorizontal_t.POINT_WORLD_TEXT_JUSTIFY_HORIZONTAL_CENTER;
+        t.JustifyVertical = PointWorldTextJustifyVertical_t.POINT_WORLD_TEXT_JUSTIFY_VERTICAL_CENTER;
+        t.ReorientMode = PointWorldTextReorientMode_t.POINT_WORLD_TEXT_REORIENT_AROUND_UP; // always faces the viewer
+        t.DispatchSpawn();
+        return t;
+    }
+
+    private static System.Drawing.Color ParseHex(string hex)
+    {
+        hex = hex.TrimStart('#');
+        return System.Drawing.Color.FromArgb(255,
+            Convert.ToInt32(hex.Substring(0, 2), 16),
+            Convert.ToInt32(hex.Substring(2, 2), 16),
+            Convert.ToInt32(hex.Substring(4, 2), 16));
+    }
+
+    // Keeps each banner locked to the middle of its owner's view, every tick (no flicker).
+    private void TickBanners()
+    {
+        if (_banners.Count == 0 && string.IsNullOrEmpty(_bannerFallbackHtml)) return;
+
+        if (Server.CurrentTime >= _bannerUntil) { ClearBanners(); return; }
+
+        foreach (var b in _banners)
+        {
+            var pawn = P(b.Owner);
+            if (pawn?.AbsOrigin == null || pawn.Health <= 0) continue;
+
+            float pitch = pawn.EyeAngles.X * MathF.PI / 180f;
+            float yaw = pawn.EyeAngles.Y * MathF.PI / 180f;
+            float fx = MathF.Cos(pitch) * MathF.Cos(yaw);
+            float fy = MathF.Cos(pitch) * MathF.Sin(yaw);
+            float fz = -MathF.Sin(pitch);
+
+            float ox = pawn.AbsOrigin.X, oy = pawn.AbsOrigin.Y, oz = pawn.AbsOrigin.Z + BannerEyeHeight;
+
+            if (b.Text is { IsValid: true })
+                b.Text.Teleport(new Vector(ox + fx * BannerDistance, oy + fy * BannerDistance, oz + fz * BannerDistance), null, null);
+            if (b.Plate is { IsValid: true })
+                b.Plate.Teleport(new Vector(ox + fx * (BannerDistance + 0.5f), oy + fy * (BannerDistance + 0.5f), oz + fz * (BannerDistance + 0.5f)), null, null);
+        }
+
+        // Dead players who can't see anyone's banner get a plain text fallback.
+        foreach (var p in Utilities.GetPlayers())
+        {
+            if (p == null || !p.IsValid || p.IsHLTV || Alive(p)) continue;
+            if (_banners.Any(b => CanSee(p, b))) continue;
+            try { p.PrintToCenterHtml(_bannerFallbackHtml); } catch { }
+        }
+    }
+
+    private void ClearBanners()
+    {
+        foreach (var b in _banners)
+        {
+            try { if (b.Text is { IsValid: true }) b.Text.Remove(); } catch { }
+            try { if (b.Plate is { IsValid: true }) b.Plate.Remove(); } catch { }
+        }
+        _banners.Clear();
+        _bannerFallbackHtml = "";
+    }
+
+    private bool CanSee(CCSPlayerController viewer, Banner b)
+    {
+        if (viewer == null || b.Owner == null) return false;
+        if (viewer.Slot == b.Owner.Slot) return true;
+        try
+        {
+            var ownerPawn = P(b.Owner);
+            var targetIdx = viewer.Pawn?.Value?.ObserverServices?.ObserverTarget.Index;
+            return ownerPawn != null && targetIdx.HasValue && targetIdx.Value == ownerPawn.Index;
+        }
+        catch { return false; }
+    }
+
+    // Each banner is only sent to its owner (and to anyone spectating that owner).
+    private void OnCheckTransmit(CCheckTransmitInfoList infoList)
+    {
+        if (_banners.Count == 0) return;
+
+        foreach ((CCheckTransmitInfo info, CCSPlayerController viewer) in infoList)
+        {
+            if (viewer == null) continue;
+            foreach (var b in _banners)
+            {
+                if (CanSee(viewer, b)) continue;
+                if (b.Text is { IsValid: true }) info.TransmitEntities.Remove(b.Text);
+                if (b.Plate is { IsValid: true }) info.TransmitEntities.Remove(b.Plate);
+            }
+        }
     }
 
     // ---------- events ----------
@@ -490,48 +720,25 @@ public sealed class SleeperEngine
         return (P(p)?.Health ?? 0) > 0;
     }
 
-    private static void Pin(CCSPlayerController p)
+    private static string SegBar(int pct, string fill)
     {
-        try
+        int filled = (int)Math.Round(pct / 5.0);
+        var sb = new StringBuilder();
+        for (int i = 0; i < 20; i++)
         {
-            var pawn = P(p);
-            if (pawn == null) return;
-            pawn.AbsVelocity = new Vector(0f, 0f, 0f);
-            pawn.Ducking = true;
-            Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_bDucking");
+            var c = i < filled ? fill : "#00000066";
+            sb.Append($"<span style='background-color:{c};width:9px;height:5px;margin-right:1px;'>&nbsp;</span>");
         }
-        catch { }
+        return sb.ToString();
     }
 
-    private static void Unpin(CCSPlayerController p)
-    {
-        try
-        {
-            var pawn = P(p);
-            if (pawn == null) return;
-            pawn.Ducking = false;
-            Utilities.SetStateChanged(pawn, "CCSPlayerPawn", "m_bDucking");
-        }
-        catch { }
-    }
-
-    private static string DefuseHud(float progress, float needed)
+    private static string DefuseHud(float progress, float needed, string label, string color)
     {
         int pct = (int)Math.Clamp(progress / needed * 100, 0, 100);
-        var ts = TimeSpan.FromSeconds(Math.Max(0, needed - progress));
-        string clock = $"00:{ts.Seconds:00}.{ts.Milliseconds:000}";
-
         return "<br><br><br><br><br><br><br><br>" +
-            "<div style='display:flex;align-items:center;background-color:#1c1c1cdd;border-top:3px solid #e8b53a;padding:12px 18px;width:470px;'>" +
-              "<div style='width:44px;height:44px;border-radius:50%;border:3px solid #e8b53a;margin-right:14px;overflow:hidden;position:relative;flex-shrink:0;'>" +
-                $"<div style='position:absolute;left:0;bottom:0;width:100%;height:{pct}%;background-color:#e8b53a66;'></div>" +
-                "<div style='position:absolute;left:0;top:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;'>" +
-                  "<font color='#ffffff' class='fontSize-m'>✂</font>" +
-                "</div>" +
-              "</div>" +
-              "<div style='flex:1;'><font color='#ffffff' class='fontSize-m'><b>You are defusing the bomb.</b></font></div>" +
-              $"<div><font color='#ffffff' class='fontSize-m'>{clock}</font></div>" +
-            "</div>";
+               $"<font class='fontSize-s'>{label}</font><br>" +
+               SegBar(pct, color) + "<br>" +
+               $"<font class='fontSize-s' color='#b0b0b0'>{progress:0.0}s</font>";
     }
 
     private void Gear(CCSPlayerController p)
@@ -548,11 +755,8 @@ public sealed class SleeperEngine
     {
         _defusing = false;
         _progress = 0;
-        if (_mole != null)
-        {
-            Emit(_mole, "Player.Defuser.DefuseStopped");
-            Unpin(_mole);
-        }
+        ReleaseDefuser(P(_mole));
+        if (_mole != null) Emit(_mole, "Player.Defuser.DefuseStopped");
         if (!string.IsNullOrEmpty(hud) && _mole != null) _mole.PrintToCenterHtml(hud);
     }
 
