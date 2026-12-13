@@ -1,6 +1,7 @@
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Commands;
+using CounterStrikeSharp.API.Modules.Entities.Constants;
 using CounterStrikeSharp.API.Modules.Utils;
 using System.Text;
 using static CounterStrikeSharp.API.Modules.Utils.ChatColors;
@@ -126,7 +127,7 @@ public sealed class SleeperEngine
         if (!_roundLive) return;
 
         var ts = Utilities.GetPlayers()
-            .Where(p => p.IsValid && p.TeamNum == 2 && P(p) is { IsAlive: true }
+            .Where(p => p.IsValid && p.TeamNum == 2 && Alive(p)
                         && (_cfg.AllowBots || !p.IsBot))
             .ToList();
         if (ts.Count == 0) return;
@@ -188,7 +189,7 @@ public sealed class SleeperEngine
     {
         if (_mole == null) { if (_defusing) ResetMole(); return; }
         var pawn = P(_mole);
-        if (pawn == null || !pawn.IsAlive || _mole.TeamNum != 2) { if (_defusing) ResetMole(); return; }
+        if (pawn == null || pawn.Health <= 0 || _mole.TeamNum != 2) { if (_defusing) ResetMole(); return; }
         if (bomb == null) { if (_defusing) ResetMole(); return; }
 
         var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Length();
@@ -219,7 +220,7 @@ public sealed class SleeperEngine
     {
         if (_decoy == null) return;
         var pawn = P(_decoy);
-        if (pawn == null || !pawn.IsAlive || _decoy.TeamNum != 2) return;
+        if (pawn == null || pawn.Health <= 0 || _decoy.TeamNum != 2) return;
         if (bomb == null) return;
 
         var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Length();
@@ -267,14 +268,14 @@ public sealed class SleeperEngine
                               $"{Red}Terrorists lose.{Default}");
 
         _nextMole = _mole;
-        Server.TerminateRound(RoundEndReason.BombDefused, 5f);
+        Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
     }
 
     // ---------- events ----------
 
     private HookResult OnBombDefused(EventBombDefused e, GameEventInfo info)
     {
-        if (P(_mole) is { IsAlive: true })
+        if (Alive(_mole))
         {
             Pay(_mole, -_cfg.MoleFailPenalty);
             Server.PrintToChatAll($" {Green}[SLEEPER]{Default} A CT beat the mole, {Yellow}{_mole.PlayerName}{Default}, to it.");
@@ -285,7 +286,7 @@ public sealed class SleeperEngine
 
     private HookResult OnBombExploded(EventBombExploded e, GameEventInfo info)
     {
-        if (P(_mole) is { IsAlive: true })
+        if (Alive(_mole))
         {
             Pay(_mole, -_cfg.MoleFailPenalty);
             Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The mole was {Yellow}{_mole.PlayerName}{Default}. They failed.");
@@ -321,7 +322,7 @@ public sealed class SleeperEngine
                 _mole = null;
                 _host.AddTimer(0.4f, () =>
                 {
-                    if (!_roundLive || P(killer) is not { IsAlive: true } || killer.TeamNum != 2) return;
+                    if (!_roundLive || !Alive(killer) || killer.TeamNum != 2) return;
                     _mole = killer;
                     _infections++;
                     Gear(killer);
@@ -354,7 +355,7 @@ public sealed class SleeperEngine
         _roundLive = false;
         _defusing = false;
 
-        if (_cfg.Persist && P(_mole) is { IsAlive: true }) _nextMole = _mole;
+        if (_cfg.Persist && Alive(_mole)) _nextMole = _mole;
         else _nextMole = null;
 
         if (_cfg.Leaderboard) PrintBoard();
@@ -384,7 +385,7 @@ public sealed class SleeperEngine
         foreach (var p in Utilities.GetPlayers())
         {
             if (p.Slot == _mole.Slot) continue;
-            if (p.TeamNum != 1 && P(p) is { IsAlive: true }) continue;
+            if (p.TeamNum != 1 && Alive(p)) continue;
             Spectate(p, target);
         }
     }
@@ -407,7 +408,7 @@ public sealed class SleeperEngine
         var origin = P(_mole).AbsOrigin!;
 
         var sb = new StringBuilder("<b>INTEL</b><br><font class='fontSize-s'>");
-        foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3 && P(p) is { IsAlive: true }))
+        foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3 && Alive(p)))
         {
             var d = P(ct)!.AbsOrigin! - origin;
             sb.Append($"{ct.PlayerName}: {d.Length():0}u {Compass(MathF.Atan2(d.Y, d.X) * 180f / MathF.PI)}<br>");
@@ -439,6 +440,12 @@ public sealed class SleeperEngine
     {
         try { return p?.Pawn?.Value; }
         catch { return null; }
+    }
+
+    private static bool Alive(CCSPlayerController p)
+    {
+        try { return (P(p)?.Health ?? 0) > 0; }
+        catch { return false; }
     }
 
     private static string Bar(int pct) => new string('█', pct / 5).PadRight(20, '░');
