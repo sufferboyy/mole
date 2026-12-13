@@ -22,6 +22,7 @@ public sealed class SleeperEngine
     private ulong _lastMoleId;
     private int _streak;
     private int _infections;
+    private int _assignTries;
     private bool _moleHasKit;
     private float _progress;
     private float _decoyProgress;
@@ -111,35 +112,37 @@ public sealed class SleeperEngine
 
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _moleHasKit = false;
-        _infections = 0; _roundLive = true;
-        Server.PrintToChatAll("[DBG] round start");
+        _infections = 0; _assignTries = 0; _roundLive = true;
+
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
         if (_mode == SleeperMode.Infected && _cfg.IntelEnabled)
             _host.AddTimer(_cfg.RevealDelay + _cfg.IntelDelay, SendIntel);
-        
+
         return HookResult.Continue;
     }
 
     private HookResult OnFreezeEnd(EventRoundFreezeEnd e, GameEventInfo info)
     {
-        Server.PrintToChatAll("[DBG] freeze end");
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
-        if (_mode == SleeperMode.Infected && _cfg.IntelEnabled)
-            _host.AddTimer(_cfg.RevealDelay + _cfg.IntelDelay, SendIntel);
         return HookResult.Continue;
     }
 
     private void AssignRoles()
     {
-        if (_mole != null || !_roundLive) return;
+        if (!_roundLive || _mole != null) return;
 
         var ts = Utilities.GetPlayers()
-            .Where(p => p.IsValid && p.TeamNum == 2 && Alive(p)
-                        && (_cfg.AllowBots || !p.IsBot))
+            .Where(p => p.TeamNum == 2 && (_cfg.AllowBots || !p.IsBot))
             .ToList();
-        Server.PrintToChatAll($"[DBG] live={_roundLive} ts={ts.Count} bots={ts.Count(x => x.IsBot)} last={_lastMoleId}");
-        if (ts.Count == 0) return;
-        Server.PrintToChatAll($"[DBG] ts={ts.Count} chance={_cfg.NoMoleChance} streak={_streak} next={_nextMole?.PlayerName ?? "null"}");
+
+        Server.PrintToChatAll($"[DBG] ts={ts.Count}");
+
+        if (ts.Count == 0)
+        {
+            if (++_assignTries <= 8) _host.AddTimer(1.0f, AssignRoles);
+            return;
+        }
+        _assignTries = 0;
 
         var carried = _nextMole != null && _streak > 0 && _streak < _cfg.MaxStreak
             ? ts.FirstOrDefault(p => p.Slot == _nextMole.Slot)
@@ -154,14 +157,15 @@ public sealed class SleeperEngine
             _streak = 0;
             if (Random.Shared.NextDouble() < _cfg.NoMoleChance)
             {
-                Server.PrintToChatAll("[DBG] NO-MOLE ROLL FIRED");
+                Server.PrintToChatAll("[DBG] no-mole roll");
                 return;
             }
             var pool = ts.Count > 1 ? ts.Where(p => p.SteamID != _lastMoleId).ToList() : ts;
             if (pool.Count == 0) pool = ts;
             _mole = pool[Random.Shared.Next(pool.Count)];
-            Server.PrintToChatAll($"[DBG] ASSIGNED {_mole.PlayerName}");
         }
+
+        Server.PrintToChatAll($"[DBG] assigned {_mole.PlayerName}");
 
         _lastMoleId = _mole.SteamID;
         Gear(_mole);
@@ -458,14 +462,22 @@ public sealed class SleeperEngine
 
     private static CCSPlayerPawn P(CCSPlayerController p)
     {
-        try { return p?.Pawn?.Value as CCSPlayerPawn; }
+        if (p == null) return null;
+        try
+        {
+            var pawn = p.Pawn?.Value as CCSPlayerPawn;
+            if (pawn != null) return pawn;
+        }
+        catch { }
+        try { return p.PlayerPawn?.Value; }
         catch { return null; }
     }
 
     private static bool Alive(CCSPlayerController p)
     {
-        try { return (P(p)?.Health ?? 0) > 0; }
-        catch { return false; }
+        if (p == null) return false;
+        try { if (p.PawnIsAlive) return true; } catch { }
+        return (P(p)?.Health ?? 0) > 0;
     }
 
     private static string Bar(int pct) => new string('█', pct / 5).PadRight(20, '░');
