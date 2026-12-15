@@ -343,19 +343,21 @@ public sealed class SleeperEngine
         _progress = 0;
         ReleaseDefuser(_mole, P(_mole));
 
-        // The sleeper never really defuses the C4 entity. Leaving it planted and ticking while the round
-        // is terminated makes the engine's win-condition pass run against a live bomb and restart the
-        // round instead of ending it, so the bomb is put into its proper defused state first.
+        // Put the C4 into its real defused state. Leaving it planted and ticking makes the engine's
+        // end-of-round pass see a live bomb and roll straight into a restart.
         _sleeperDefused = true;
         StopBomb();
 
         EmitWorld("c4.disarmfinish");
-        PlayVictoryMusic();
         Pay(_mole, _cfg.MoleReward);
         _streak++;
 
         foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3))
             Pay(ct, _cfg.CtHelperReward);
+
+        // TerminateRound does not grant a round win by itself, so the point is awarded by hand.
+        // Without this the round ends with no score for either side.
+        AwardCtRoundWin();
 
         _nextMole = _mole;
         _moleWonRound = true;   // suppresses stock panel & renders custom green SLEEPER WINS panel
@@ -363,9 +365,20 @@ public sealed class SleeperEngine
         Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
     }
 
-    // Marks the planted C4 as defused and stops its timer so the normal defusal round-end flow runs.
+    // Marks the planted C4 as defused, stops its timer and clears the game rules' planted flag.
     private static void StopBomb()
     {
+        try
+        {
+            var rules = Utilities.GetGameRules();
+            if (rules != null)
+            {
+                rules.BombPlanted = false;
+                Utilities.SetStateChanged(rules, "CCSGameRules", "m_bBombPlanted");
+            }
+        }
+        catch { }
+
         var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
         if (bomb == null) return;
 
@@ -378,23 +391,26 @@ public sealed class SleeperEngine
         Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
     }
 
-    // Victory sting, emitted straight onto every player's entity. Going through the sound event system
-    // (rather than the music player) means this is always the stock cue and never the winner's own
-    // music kit, which would otherwise play on the MVP card.
-    private const string VictoryMusic = "Music.MVPMusic";
-    private const float VictoryMusicDelay = 0.4f;
-
-    private void PlayVictoryMusic()
+    // TerminateRound only forces intermission; score is untouched. The defuse is a CT round win, so the
+    // CT point is written directly to the team entity.
+    private static void AwardCtRoundWin()
     {
-        _host.AddTimer(VictoryMusicDelay, () =>
+        var ct = Utilities.GetTeam(3);
+        if (ct == null) { Log("AwardCtRoundWin: CT team not found, score not awarded"); return; }
+        try
         {
-            foreach (var p in Utilities.GetPlayers())
-            {
-                if (p == null || !p.IsValid || p.IsBot) continue;
-                try { p.EmitSound(VictoryMusic); } catch { }
-            }
-        });
+            int before = ct.Score;
+            ct.Score = before + 1;
+            Utilities.SetStateChanged(ct, "CCSTeam", "m_iScore");
+            Log($"CT score awarded: {before} -> {ct.Score}");
+        }
+        catch (Exception ex) { Log($"AwardCtRoundWin FAILED: {ex.GetType().Name}: {ex.Message}"); }
     }
+
+    // Music kit forced onto the round_mvp event. This rides the game's own music player, so the client
+    // gets this kit's anthem instead of whatever kit the winner has equipped.
+    // 1 = Valve, Counter-Strike 2 (default). Swap for any music kit def index.
+    private const long VictoryMusicKit = 1;
 
     private static void SetPlayerName(CCSPlayerController p, string name)
     {
@@ -548,6 +564,11 @@ public sealed class SleeperEngine
         Log($"round_mvp hook fired; stock MVP = {e.Userid?.PlayerName}; mole = {_mole?.PlayerName}");
         if (_mole == null || !_mole.IsValid) return HookResult.Continue;
 
+        // Force the victory anthem. Sent on the game's own event (Pre hook), so the client's music
+        // player takes this kit rather than the winner's equipped one.
+        e.Musickitid = VictoryMusicKit;
+        e.Nomusic = false;
+
         // The sleeper is always the MVP when they win.
         var original = e.Userid;
         if (original != null && original.IsValid && original.Slot != _mole.Slot)
@@ -604,7 +625,7 @@ public sealed class SleeperEngine
 
     private HookResult OnBombDefused(EventBombDefused e, GameEventInfo info)
     {
-        // The sleeper's own win already paid out and stopped the bomb; don't charge the fail penalty.
+        // The sleeper's own win already paid out, scored and stopped the bomb; don't charge the penalty.
         if (_sleeperDefused)
         {
             _roundLive = false;
