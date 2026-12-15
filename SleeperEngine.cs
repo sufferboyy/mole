@@ -35,6 +35,7 @@ public sealed class SleeperEngine
     private float _lastTick;
     private bool _roundLive;
     private bool _sleeperDefused;
+    private bool _engineEndedRound;
 
     private bool _moleWonRound;
     private CCSPlayerController _maskedMole;
@@ -145,6 +146,7 @@ public sealed class SleeperEngine
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _sleeperDefused = false;
+        _engineEndedRound = false;
         _moleWonRound = false;
         _winPanelHtml = null;
         _intelSuspects.Clear();
@@ -343,11 +345,6 @@ public sealed class SleeperEngine
         _progress = 0;
         ReleaseDefuser(_mole, P(_mole));
 
-        // Put the C4 into its real defused state. Leaving it planted and ticking makes the engine's
-        // end-of-round pass see a live bomb and roll straight into a restart.
-        _sleeperDefused = true;
-        StopBomb();
-
         EmitWorld("c4.disarmfinish");
         Pay(_mole, _cfg.MoleReward);
         _streak++;
@@ -355,38 +352,69 @@ public sealed class SleeperEngine
         foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3))
             Pay(ct, _cfg.CtHelperReward);
 
-        // TerminateRound does not grant a round win by itself, so the point is awarded by hand.
-        // Without this the round ends with no score for either side.
-        AwardCtRoundWin();
-
         _nextMole = _mole;
         _moleWonRound = true;   // suppresses stock panel & renders custom green SLEEPER WINS panel
 
-        Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
+        _sleeperDefused = true;
+        _engineEndedRound = false;
+
+        // Hand the defuse to the engine rather than writing the outcome ourselves. Its own Defuse()
+        // awards the CT point, fires bomb_defused, sets the defused state and terminates the round.
+        TriggerNativeDefuse();
+
+        // Fallback: if the engine ignored it, force the outcome so the round still resolves.
+        _host.AddTimer(0.35f, () =>
+        {
+            if (_engineEndedRound || !_sleeperDefused || !_moleWonRound) return;
+            Log("engine did not take the defuse; forcing round end manually");
+            ForceBombDefused();
+            AwardCtRoundWin();
+            Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
+        });
     }
 
-    // Marks the planted C4 as defused, stops its timer and clears the game rules' planted flag.
-    // CCSGameRules is not a CBaseEntity, so SetStateChanged cannot be used on it; the server-side
-    // win-condition check reads the field directly.
-    private static void StopBomb()
+    // The bomb's Think only defuses when m_flDefuseCountDown is non-zero AND already elapsed. Writing a
+    // past countdown with a defuser set makes the engine call Defuse() on its next think, exactly as a
+    // real CT defuse would. m_bBombTicking is deliberately left alone here: clearing it stops the
+    // bomb thinking, which is what previously prevented the defuse from ever happening.
+    private void TriggerNativeDefuse()
     {
+        var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
+        if (bomb == null) { Log("TriggerNativeDefuse: no planted_c4 found"); return; }
+
+        var pawn = P(_mole);
+        if (pawn != null) { try { bomb.Defuser = pawn; } catch { } }
+        try { bomb.DefuseLength = Math.Max(1f, _cfg.DefuseTime); } catch { }
+        try { bomb.DefuseCountDown = Server.CurrentTime; } catch { }
+
+        Dirty(bomb, "CPlantedC4", "m_hDefuser");
+        Dirty(bomb, "CPlantedC4", "m_flDefuseLength");
+        Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
+
+        Log($"native defuse requested: now={Server.CurrentTime:0.00} countdown={bomb.DefuseCountDown:0.00} ticking={bomb.BombTicking}");
+    }
+
+    // Manual fallback only: writes the defused state outright and clears the planted flag.
+    // BombPlanted must go last, because the win check is "planted && defused".
+    private void ForceBombDefused()
+    {
+        var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
+        if (bomb != null)
+        {
+            try { bomb.BombDefused = true; } catch { }
+            try { bomb.BombTicking = false; } catch { }
+            try { bomb.DefuseCountDown = Server.CurrentTime; } catch { }
+            Dirty(bomb, "CPlantedC4", "m_bBombDefused");
+            Dirty(bomb, "CPlantedC4", "m_bBombTicking");
+            Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
+        }
+
         try
         {
             var rules = Utilities.GetGameRules();
             if (rules != null) rules.BombPlanted = false;
         }
         catch { }
-
-        var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
-        if (bomb == null) return;
-
-        try { bomb.BombTicking = false; } catch { }
-        try { bomb.BombDefused = true; } catch { }
-        try { bomb.DefuseCountDown = 0f; } catch { }
-
-        Dirty(bomb, "CPlantedC4", "m_bBombTicking");
-        Dirty(bomb, "CPlantedC4", "m_bBombDefused");
-        Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
     }
 
     // TerminateRound only forces intermission; score is untouched. The defuse is a CT round win, so the
@@ -632,10 +660,13 @@ public sealed class SleeperEngine
 
     private HookResult OnBombDefused(EventBombDefused e, GameEventInfo info)
     {
-        // The sleeper's own win already paid out, scored and stopped the bomb; don't charge the penalty.
+        _roundLive = false;
+
+        // The sleeper's own win already paid out and drove the defuse; don't charge the penalty.
         if (_sleeperDefused)
         {
-            _roundLive = false;
+            _engineEndedRound = true;
+            Log("bomb_defused received from the engine; native defuse took");
             return HookResult.Continue;
         }
 
@@ -644,7 +675,6 @@ public sealed class SleeperEngine
             Pay(_mole, -_cfg.MoleFailPenalty);
             Server.PrintToChatAll($" {Green}[Game]{Default} A CT beat the sleeper, {Yellow}{_mole.PlayerName}{Default}, to it.");
         }
-        _roundLive = false;
         return HookResult.Continue;
     }
 
@@ -755,6 +785,7 @@ public sealed class SleeperEngine
     {
         _roundLive = false;
         _defusing = false;
+        _engineEndedRound = true;
 
         if (_cfg.Persist && Alive(_mole)) _nextMole = _mole;
         else _nextMole = null;
