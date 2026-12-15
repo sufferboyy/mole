@@ -66,6 +66,8 @@ public sealed class SleeperEngine
             ? SleeperMode.Infected
             : SleeperMode.Standard;
 
+        ApplyNoTeamkillKick();
+
         _host.RegisterEventHandler<EventRoundStart>(OnRoundStart);
         _host.RegisterEventHandler<EventRoundFreezeEnd>(OnFreezeEnd);
         _host.RegisterEventHandler<EventBombDefused>(OnBombDefused);
@@ -85,6 +87,19 @@ public sealed class SleeperEngine
         _host.AddCommand("jam", "T signal jammer to block CT intel and drone (30s team cooldown).", CmdJam);
         _host.AddCommand("suspect", "Vote a Terrorist as suspect to lift FF penalties. !suspect <name>", CmdSuspect);
         _host.AddCommand("mode", "Show or set the ruleset (Admin). !mode infected", CmdMode);
+    }
+
+    // ---------- no teamkill kicks ----------
+
+    // CS2 kicks players via its built-in team-damage cvars. Disable them (and push the
+    // thresholds out of reach as a fallback). Reapplied every round in case server.cfg or a
+    // map change resets them.
+    private static void ApplyNoTeamkillKick()
+    {
+        Server.ExecuteCommand("mp_autokick 0");
+        Server.ExecuteCommand("mp_td_dmgtokick 999999");
+        Server.ExecuteCommand("mp_td_dmgtowarn 999999");
+        Server.ExecuteCommand("mp_td_spawndmgthreshold 999999");
     }
 
     // ---------- mode ----------
@@ -135,6 +150,8 @@ public sealed class SleeperEngine
 
     private HookResult OnRoundStart(EventRoundStart e, GameEventInfo info)
     {
+        ApplyNoTeamkillKick();
+
         RestoreMaskedMoleName();
 
         var rules = Utilities.GetGameRules();
