@@ -507,29 +507,21 @@ public sealed class SleeperEngine
     {
         var sb = new StringBuilder();
         sb.Append(
-            "<div style='background-color:#1e4a2b;width:640px;padding:14px 24px;'>" +
-                "<font color='#5ce075' class='fontSize-xxl'><b>&raquo;&nbsp;&nbsp;SLEEPER&nbsp;WINS&nbsp;&nbsp;&laquo;</b></font><br>" +
-                "<font color='#e6f5ea' class='fontSize-s'>The sleeper defused the bomb.</font>" +
-            "</div>");
+            "<font color='#5ce075' class='fontSize-l'><b>&nbsp;&raquo; SLEEPER WINS &laquo;&nbsp;</b></font><br>" +
+            "<font color='#e6f5ea'>The sleeper defused the bomb.</font>");
 
         if (_mvpIsMole)
         {
-            sb.Append(
-                "<div style='background-color:#266338;width:640px;padding:6px 24px;'>" +
-                    "<span style='background-color:#161d18;color:#ffffff;padding:3px 9px;margin-right:8px;'><b>?</b></span>" +
-                    "<span style='background-color:#14381f;color:#9be8ad;padding:1px 4px;margin-right:5px;'><font class='fontSize-xs'>MVP</font></span>" +
-                    "<font color='#ffffff' class='fontSize-s'><b>Unidentified Sleeper</b></font>" +
-                "</div>");
+            sb.Append("<br><font color='#9be8ad'>MVP: <b>Unidentified Sleeper</b></font>");
         }
         else if (!string.IsNullOrEmpty(_mvpName))
         {
             var safeName = WebUtility.HtmlEncode(_mvpName);
-            sb.Append(
-                "<div style='background-color:#266338;width:640px;padding:6px 24px;'>" +
-                    "<span style='background-color:#14381f;color:#9be8ad;padding:1px 4px;margin-right:5px;'><font class='fontSize-xs'>MVP</font></span>" +
-                    $"<font color='#ffffff' class='fontSize-s'><b>{safeName}</b></font>" +
-                "</div>");
+            sb.Append($"<br><font color='#9be8ad'>MVP: <b>{safeName}</b></font>");
         }
+
+        // Trailing line breaks push CS2's bottom-anchored center HUD box upward toward the middle of the screen
+        sb.Append("<br><br><br>");
 
         var html = sb.ToString();
         foreach (var p in Utilities.GetPlayers())
@@ -1006,67 +998,161 @@ public sealed class SleeperEngine
 
         try
         {
-            if (!string.IsNullOrWhiteSpace(_cfg.MoleGloves))
-            {
-                p.GiveNamedItem(_cfg.MoleGloves);
-            }
-
-            if (!string.IsNullOrWhiteSpace(_cfg.MoleKnife))
-            {
-                CBasePlayerWeapon oldKnife = null;
-                var weapons = pawn.WeaponServices?.MyWeapons;
-                if (weapons != null)
-                {
-                    foreach (var handle in weapons)
-                    {
-                        var wep = handle.Value;
-                        if (wep != null && wep.IsValid &&
-                            (wep.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
-                             wep.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            oldKnife = wep;
-                            break;
-                        }
-                    }
-                }
-
-                if (oldKnife != null && !oldKnife.DesignerName.Equals(_cfg.MoleKnife, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (pawn.WeaponServices != null)
-                    {
-                        pawn.WeaponServices.ActiveWeapon.Raw = oldKnife.EntityHandle.Raw;
-                        Dirty(pawn, "CBasePlayerPawn", "m_pWeaponServices");
-                    }
-
-                    Server.ExecuteCommand("mp_drop_knife_enable 1");
-                    p.DropActiveWeapon();
-                    Server.ExecuteCommand("mp_drop_knife_enable 0");
-
-                    if (oldKnife.IsValid)
-                        oldKnife.AcceptInput("Kill");
-                }
-
-                p.GiveNamedItem(_cfg.MoleKnife);
-
-                // Ensure the player never ends up without a knife if the custom knife classname fails to spawn
-                _host.AddTimer(0.1f, () =>
-                {
-                    if (p == null || !p.IsValid || !Alive(p)) return;
-                    var currentPawn = P(p);
-                    var currentWeapons = currentPawn?.WeaponServices?.MyWeapons;
-                    if (currentWeapons == null) return;
-
-                    bool hasKnife = currentWeapons.Any(h =>
-                        h.Value != null && h.Value.IsValid &&
-                        (h.Value.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
-                         h.Value.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)));
-
-                    if (!hasKnife)
-                        p.GiveNamedItem("weapon_knife_t");
-                });
-            }
+            ApplyRedGloves(p, pawn);
+            ApplySpecialKnife(p, pawn);
         }
         catch { }
+    }
+
+    private void ApplyRedGloves(CCSPlayerController p, CCSPlayerPawn pawn)
+    {
+        var (gloveDefIndex, glovePaintKit) = ResolveRedGloves(_cfg.MoleGloves);
+
+        CEconWearable wearable = null;
+        if (pawn.MyWearables.Count > 0 && pawn.MyWearables[0].Value != null && pawn.MyWearables[0].Value.IsValid)
+            wearable = pawn.MyWearables[0].Value;
+        else
+            wearable = Utilities.CreateEntityByName<CEconWearable>("wearable_item");
+
+        if (wearable == null || !wearable.IsValid) return;
+
+        wearable.AttributeManager.Item.ItemDefinitionIndex = gloveDefIndex;
+        wearable.AttributeManager.Item.ItemID = 16384;
+        wearable.AttributeManager.Item.ItemIDLow = 16384;
+        wearable.AttributeManager.Item.ItemIDHigh = 16384;
+        wearable.AttributeManager.Item.AccountID = (uint)p.SteamID;
+        wearable.AttributeManager.Item.EntityQuality = 3;
+        wearable.AttributeManager.Item.Initialized = true;
+
+        wearable.FallbackPaintKit = glovePaintKit;
+        wearable.FallbackSeed = 0;
+        wearable.FallbackWear = 0.001f;
+
+        if (pawn.MyWearables.Count == 0)
+            wearable.DispatchSpawn();
+
+        wearable.AcceptInput("FollowEntity", pawn, wearable, "!activator");
+        pawn.AcceptInput("SetBodyGroup", null, null, "default_gloves,1");
+
+        Dirty(wearable, "CEconEntity", "m_AttributeManager");
+        Dirty(wearable, "CEconEntity", "m_nFallbackPaintKit");
+        Dirty(wearable, "CEconEntity", "m_flFallbackWear");
+        Dirty(pawn, "CBasePlayerPawn", "m_hMyWearables");
+
+        // Cycle active weapon to force the first-person viewmodel to refresh the gloves
+        _host.AddTimer(0.05f, () =>
+        {
+            if (p == null || !p.IsValid || !Alive(p)) return;
+            var active = P(p)?.WeaponServices?.ActiveWeapon.Value;
+            if (active != null && active.IsValid)
+            {
+                p.ExecuteClientCommand("lastinv");
+                _host.AddTimer(0.05f, () =>
+                {
+                    if (p != null && p.IsValid && Alive(p))
+                        p.ExecuteClientCommand("lastinv");
+                });
+            }
+        });
+    }
+
+    private void ApplySpecialKnife(CCSPlayerController p, CCSPlayerPawn pawn)
+    {
+        var (knifeDesigner, knifeDefIndex) = ResolveSpecialKnife(_cfg.MoleKnife);
+
+        var weapons = pawn.WeaponServices?.MyWeapons;
+        if (weapons != null)
+        {
+            foreach (var handle in weapons.ToList())
+            {
+                var wep = handle.Value;
+                if (wep != null && wep.IsValid &&
+                    (wep.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
+                     wep.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)))
+                {
+                    pawn.RemovePlayerItem(wep);
+                    wep.AcceptInput("Kill");
+                }
+            }
+        }
+
+        p.GiveNamedItem(knifeDesigner);
+
+        _host.AddTimer(0.05f, () =>
+        {
+            if (p == null || !p.IsValid || !Alive(p)) return;
+            var currentPawn = P(p);
+            var currentWeapons = currentPawn?.WeaponServices?.MyWeapons;
+            if (currentWeapons == null) return;
+
+            CBasePlayerWeapon foundKnife = null;
+            foreach (var handle in currentWeapons)
+            {
+                var wep = handle.Value;
+                if (wep != null && wep.IsValid &&
+                    (wep.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
+                     wep.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)))
+                {
+                    foundKnife = wep;
+                    break;
+                }
+            }
+
+            if (foundKnife == null)
+            {
+                p.GiveNamedItem("weapon_knife_t");
+                return;
+            }
+
+            foundKnife.AttributeManager.Item.ItemDefinitionIndex = knifeDefIndex;
+            foundKnife.AttributeManager.Item.EntityQuality = 3;
+            foundKnife.AttributeManager.Item.ItemID = 16384;
+            foundKnife.AttributeManager.Item.ItemIDLow = 16384;
+            foundKnife.AttributeManager.Item.ItemIDHigh = 16384;
+            foundKnife.AttributeManager.Item.AccountID = (uint)p.SteamID;
+            foundKnife.AttributeManager.Item.Initialized = true;
+            Dirty(foundKnife, "CEconEntity", "m_AttributeManager");
+        });
+    }
+
+    private static (ushort defIndex, int paintKit) ResolveRedGloves(string configured)
+    {
+        var key = configured?.Trim().ToLowerInvariant() ?? "";
+        return key switch
+        {
+            var s when s.Contains("sport") => (5030, 10075),       // Sport Gloves | Scarlet Shamagh (red)
+            var s when s.Contains("moto") => (5033, 10079),        // Moto Gloves | Blood Pressure (red)
+            var s when s.Contains("slick") || s.Contains("driver") => (5031, 10069), // Driver Gloves | Rezan the Red
+            var s when s.Contains("bloodhound") => (5027, 10006),  // Bloodhound Gloves | Crimson Web
+            var s when s.Contains("handwrap") || s.Contains("leather") => (5032, 10053), // Hand Wraps | Slaughter (red)
+            var s when s.Contains("brokenfang") => (4725, 10085),  // Broken Fang Gloves | Needle Point (red)
+            _ => (5034, 10033)                                     // Specialist Gloves | Crimson Kimono (bright red)
+        };
+    }
+
+    private static (string designer, ushort defIndex) ResolveSpecialKnife(string configured)
+    {
+        var key = configured?.Trim().ToLowerInvariant() ?? "";
+        return key switch
+        {
+            var s when s.Contains("talon") || s.Contains("widowmaker") => ("weapon_knife_talon", 523),
+            var s when s.Contains("kukri") => ("weapon_knife_kukri", 526),
+            var s when s.Contains("butterfly") => ("weapon_knife_butterfly", 515),
+            var s when s.Contains("m9") => ("weapon_knife_m9_bayonet", 508),
+            var s when s.Contains("bayonet") => ("weapon_bayonet", 500),
+            var s when s.Contains("flip") => ("weapon_knife_flip", 505),
+            var s when s.Contains("gut") => ("weapon_knife_gut", 506),
+            var s when s.Contains("skeleton") => ("weapon_knife_skeleton", 525),
+            var s when s.Contains("stiletto") => ("weapon_knife_stiletto", 522),
+            var s when s.Contains("ursus") => ("weapon_knife_ursus", 519),
+            var s when s.Contains("nomad") => ("weapon_knife_nomad", 521),
+            var s when s.Contains("paracord") => ("weapon_knife_paracord", 517),
+            var s when s.Contains("bowie") => ("weapon_knife_survival_bowie", 514),
+            var s when s.Contains("tactical") || s.Contains("huntsman") => ("weapon_knife_tactical", 509),
+            var s when s.Contains("falchion") => ("weapon_knife_falchion", 512),
+            var s when s.Contains("push") || s.Contains("shadow") => ("weapon_knife_push", 516),
+            _ => ("weapon_knife_karambit", 507) // Curved Karambit by default
+        };
     }
 
     private void StopDefuse(string hud)
