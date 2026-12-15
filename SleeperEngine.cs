@@ -144,6 +144,7 @@ public sealed class SleeperEngine
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _moleWonRound = false;
+        _winPanelHtml = null;
         _intelSuspects.Clear();
         _rolesAssigned = false;
         _droneCooldownUntil = 0f;
@@ -255,7 +256,11 @@ public sealed class SleeperEngine
         _lastTick = now;
         if (delta <= 0f || delta > 0.5f) delta = 0.05f;
 
-        if (_moleWonRound) return;   // round is over; stock win panel handles the display
+        if (_moleWonRound)
+        {
+            DrawMoleWinPanel();
+            return;
+        }
 
         if (!_roundLive) return;
         var bomb = Utilities.FindAllEntitiesByDesignerName<CBaseEntity>("planted_c4").FirstOrDefault();
@@ -486,6 +491,7 @@ public sealed class SleeperEngine
     {
         if (!_moleWonRound) return HookResult.Continue;
 
+        Log($"cs_win_panel_round hook fired; funfact was '{e.FunfactToken}'");
         e.FunfactToken = SleeperWinSubtitle;
         e.FunfactPlayer = null;
         e.FunfactData1 = 0;
@@ -497,6 +503,7 @@ public sealed class SleeperEngine
     private HookResult OnRoundMvp(EventRoundMvp e, GameEventInfo info)
     {
         if (!_moleWonRound) return HookResult.Continue;
+        Log($"round_mvp hook fired; stock MVP = {e.Userid?.PlayerName}; mole = {_mole?.PlayerName}");
         if (_mole == null || !_mole.IsValid) return HookResult.Continue;
 
         // The sleeper is always the MVP when they win.
@@ -527,6 +534,30 @@ public sealed class SleeperEngine
         }
 
         return HookResult.Continue;
+    }
+
+    private string _winPanelHtml;
+
+    // The stock ROUND WON / ROUND LOST banner cannot be re-worded from a server plugin, so this big
+    // panel is what tells everyone the sleeper won.
+    private void DrawMoleWinPanel()
+    {
+        if (_winPanelHtml == null)
+        {
+            const string pad = "&nbsp;&nbsp;&nbsp;&nbsp;";
+            var sb = new StringBuilder();
+            sb.Append($"<font color='#5ce075' class='fontSize-xl'><b>{pad}SLEEPER{pad}</b></font><br>");
+            sb.Append($"<font color='#5ce075' class='fontSize-xl'><b>{pad}&raquo;&nbsp;WINS&nbsp;&laquo;{pad}</b></font><br>");
+            sb.Append($"<font color='#e6f5ea' class='fontSize-s'>{pad}The&nbsp;Sleeper&nbsp;defused&nbsp;the&nbsp;bomb.{pad}</font><br>");
+            sb.Append("<font color='#9be8ad' class='fontSize-s'>MVP:&nbsp;<b>Unidentified&nbsp;Sleeper</b></font>");
+            _winPanelHtml = sb.ToString();
+        }
+
+        foreach (var p in Utilities.GetPlayers())
+        {
+            if (p != null && p.IsValid && !p.IsBot)
+                p.PrintToCenterHtml(_winPanelHtml);
+        }
     }
 
     // ---------- events ----------
@@ -988,18 +1019,34 @@ public sealed class SleeperEngine
                $"<font class='fontSize-s' color='#b0b0b0'>{progress:0.0}s</font>";
     }
 
+    // Set to false once everything is confirmed working.
+    private const bool DebugLogging = true;
+
+    private static void Log(string msg)
+    {
+        if (!DebugLogging) return;
+        try { Server.PrintToConsole($"[Sleeper] {msg}"); } catch { }
+    }
+
+    private static void GearLog(CCSPlayerController p, string msg)
+    {
+        Log(msg);
+        if (!DebugLogging) return;
+        try { if (p != null && p.IsValid && !p.IsBot) p.PrintToChat($" [Sleeper debug] {msg}"); } catch { }
+    }
+
     private void Gear(CCSPlayerController p)
     {
-        if (p == null || !p.IsValid || !Alive(p)) return;
+        if (p == null || !p.IsValid || !Alive(p)) { Log("Gear skipped: player invalid or dead"); return; }
         var pawn = P(p);
-        if (pawn == null) return;
+        if (pawn == null) { Log("Gear skipped: no pawn"); return; }
 
-        try
-        {
-            ApplyRedGloves(p, pawn);
-            ApplySpecialKnife(p, pawn);
-        }
-        catch { }
+        // Each step is isolated: a failure in one must never stop the other.
+        try { ApplyRedGloves(p, pawn); }
+        catch (Exception ex) { GearLog(p, $"gloves FAILED: {ex.GetType().Name}: {ex.Message}"); }
+
+        try { ApplySpecialKnife(p, pawn); }
+        catch (Exception ex) { GearLog(p, $"knife FAILED: {ex.GetType().Name}: {ex.Message}"); }
     }
 
     // ---- econ attribute helper ----
@@ -1060,6 +1107,7 @@ public sealed class SleeperEngine
 
         item.Initialized = true;
 
+        GearLog(p, $"gloves set: def {gloveDefIndex}, paint {glovePaintKit}, paintAttrOk={!_setAttrBroken}");
         unchecked { pawn.EconGlovesChanged++; }
         Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
         Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
@@ -1076,70 +1124,65 @@ public sealed class SleeperEngine
         });
     }
 
+    private static CBasePlayerWeapon FindKnife(CCSPlayerPawn pawn)
+    {
+        var weapons = pawn?.WeaponServices?.MyWeapons;
+        if (weapons == null) return null;
+        foreach (var handle in weapons)
+        {
+            var wep = handle.Value;
+            if (wep != null && wep.IsValid &&
+                (wep.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
+                 wep.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)))
+                return wep;
+        }
+        return null;
+    }
+
     private void ApplySpecialKnife(CCSPlayerController p, CCSPlayerPawn pawn)
     {
         var (_, knifeDefIndex) = ResolveSpecialKnife(_cfg.MoleKnife);
 
-        var weapons = pawn.WeaponServices?.MyWeapons;
-        if (weapons != null)
+        // Reuse the knife the player already has (swapping it in place avoids racing with a deleted
+        // entity); only give one if they have none.
+        if (FindKnife(pawn) == null) p.GiveNamedItem("weapon_knife");
+
+        _host.AddTimer(0.15f, () =>
         {
-            foreach (var handle in weapons.ToList())
+            try
             {
-                var wep = handle.Value;
-                if (wep != null && wep.IsValid &&
-                    (wep.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
-                     wep.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)))
+                if (p == null || !p.IsValid || !Alive(p)) return;
+                var currentPawn = P(p);
+                var knife = FindKnife(currentPawn);
+                if (knife == null) { GearLog(p, "knife FAILED: no knife entity found"); return; }
+
+                var item = knife.AttributeManager.Item;
+                var before = item.ItemDefinitionIndex;
+                knife.AcceptInput("ChangeSubclass", value: knifeDefIndex.ToString());
+
+                item.ItemDefinitionIndex = knifeDefIndex;
+                item.EntityQuality = 3;
+                StampItemId(item, p);
+                item.AttributeList.Attributes.RemoveAll();
+                item.NetworkedDynamicAttributes.Attributes.RemoveAll();
+                item.Initialized = true;
+                Dirty(knife, "CEconEntity", "m_AttributeManager");
+
+                GearLog(p, $"knife set: {knife.DesignerName} def {before} -> {knifeDefIndex}");
+
+                // Re-deploy so the viewmodel loads the new model (humans only; bots can't run this).
+                if (!p.IsBot)
                 {
-                    pawn.RemovePlayerItem(wep);
-                    wep.AcceptInput("Kill");
+                    p.ExecuteClientCommand("slot1");
+                    _host.AddTimer(0.1f, () =>
+                    {
+                        if (p != null && p.IsValid && Alive(p)) p.ExecuteClientCommand("slot3");
+                    });
                 }
             }
-        }
-
-        // Every knife is a plain "weapon_knife" entity; the model comes from its subclass/def index.
-        // Giving "weapon_knife_karambit" by name only gives the default knife with a wrong def index.
-        p.GiveNamedItem("weapon_knife");
-
-        _host.AddTimer(0.1f, () =>
-        {
-            if (p == null || !p.IsValid || !Alive(p)) return;
-            var currentPawn = P(p);
-            var currentWeapons = currentPawn?.WeaponServices?.MyWeapons;
-            if (currentWeapons == null) return;
-
-            CBasePlayerWeapon foundKnife = null;
-            foreach (var handle in currentWeapons)
+            catch (Exception ex)
             {
-                var wep = handle.Value;
-                if (wep != null && wep.IsValid &&
-                    (wep.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
-                     wep.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)))
-                {
-                    foundKnife = wep;
-                    break;
-                }
-            }
-
-            if (foundKnife == null) return;
-
-            var item = foundKnife.AttributeManager.Item;
-            if (item.ItemDefinitionIndex != knifeDefIndex)
-                foundKnife.AcceptInput("ChangeSubclass", value: knifeDefIndex.ToString());
-
-            item.ItemDefinitionIndex = knifeDefIndex;
-            item.EntityQuality = 3; // "unusual" quality, required for the knife model to be used
-            StampItemId(item, p);
-            item.AttributeList.Attributes.RemoveAll();
-            item.NetworkedDynamicAttributes.Attributes.RemoveAll();
-            item.Initialized = true;
-            Dirty(foundKnife, "CEconEntity", "m_AttributeManager");
-
-            // If the sleeper is holding the knife right now, re-equip it so the new viewmodel loads.
-            var active = currentPawn.WeaponServices?.ActiveWeapon.Value;
-            if (active == null || !active.IsValid ||
-                active.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase))
-            {
-                p.ExecuteClientCommand("slot3");
+                GearLog(p, $"knife FAILED: {ex.GetType().Name}: {ex.Message}");
             }
         });
     }
