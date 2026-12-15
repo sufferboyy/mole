@@ -34,6 +34,7 @@ public sealed class SleeperEngine
     private bool _decoyBarActive;
     private float _lastTick;
     private bool _roundLive;
+    private bool _sleeperDefused;
 
     private bool _moleWonRound;
     private CCSPlayerController _maskedMole;
@@ -143,6 +144,7 @@ public sealed class SleeperEngine
 
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
+        _sleeperDefused = false;
         _moleWonRound = false;
         _winPanelHtml = null;
         _intelSuspects.Clear();
@@ -341,7 +343,14 @@ public sealed class SleeperEngine
         _progress = 0;
         ReleaseDefuser(_mole, P(_mole));
 
+        // The sleeper never really defuses the C4 entity. Leaving it planted and ticking while the round
+        // is terminated makes the engine's win-condition pass run against a live bomb and restart the
+        // round instead of ending it, so the bomb is put into its proper defused state first.
+        _sleeperDefused = true;
+        StopBomb();
+
         EmitWorld("c4.disarmfinish");
+        PlayVictoryMusic();
         Pay(_mole, _cfg.MoleReward);
         _streak++;
 
@@ -352,6 +361,39 @@ public sealed class SleeperEngine
         _moleWonRound = true;   // suppresses stock panel & renders custom green SLEEPER WINS panel
 
         Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
+    }
+
+    // Marks the planted C4 as defused and stops its timer so the normal defusal round-end flow runs.
+    private static void StopBomb()
+    {
+        var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
+        if (bomb == null) return;
+
+        try { bomb.BombTicking = false; } catch { }
+        try { bomb.BombDefused = true; } catch { }
+        try { bomb.DefuseCountDown = 0f; } catch { }
+
+        Dirty(bomb, "CPlantedC4", "m_bBombTicking");
+        Dirty(bomb, "CPlantedC4", "m_bBombDefused");
+        Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
+    }
+
+    // Victory sting, emitted straight onto every player's entity. Going through the sound event system
+    // (rather than the music player) means this is always the stock cue and never the winner's own
+    // music kit, which would otherwise play on the MVP card.
+    private const string VictoryMusic = "Music.MVPMusic";
+    private const float VictoryMusicDelay = 0.4f;
+
+    private void PlayVictoryMusic()
+    {
+        _host.AddTimer(VictoryMusicDelay, () =>
+        {
+            foreach (var p in Utilities.GetPlayers())
+            {
+                if (p == null || !p.IsValid || p.IsBot) continue;
+                try { p.EmitSound(VictoryMusic); } catch { }
+            }
+        });
     }
 
     private static void SetPlayerName(CCSPlayerController p, string name)
@@ -562,6 +604,13 @@ public sealed class SleeperEngine
 
     private HookResult OnBombDefused(EventBombDefused e, GameEventInfo info)
     {
+        // The sleeper's own win already paid out and stopped the bomb; don't charge the fail penalty.
+        if (_sleeperDefused)
+        {
+            _roundLive = false;
+            return HookResult.Continue;
+        }
+
         if (Alive(_mole))
         {
             Pay(_mole, -_cfg.MoleFailPenalty);
@@ -573,6 +622,8 @@ public sealed class SleeperEngine
 
     private HookResult OnBombExploded(EventBombExploded e, GameEventInfo info)
     {
+        if (_sleeperDefused) return HookResult.Continue;
+
         if (Alive(_mole))
         {
             Pay(_mole, -_cfg.MoleFailPenalty);
@@ -1041,18 +1092,14 @@ public sealed class SleeperEngine
         var pawn = P(p);
         if (pawn == null) { Log("Gear skipped: no pawn"); return; }
 
-        // Each step is isolated: a failure in one must never stop the other.
         try { ApplyRedGloves(p, pawn); }
         catch (Exception ex) { GearLog(p, $"gloves FAILED: {ex.GetType().Name}: {ex.Message}"); }
-
-        try { ApplySpecialKnife(p, pawn); }
-        catch (Exception ex) { GearLog(p, $"knife FAILED: {ex.GetType().Name}: {ex.Message}"); }
     }
 
     // ---- econ attribute helper ----
     // CS2 has no managed way to add item attributes, so this calls the engine's
     // CAttributeList::SetOrAddAttributeValueByName directly. If a CS2 update breaks the signature the
-    // call simply fails once and the paint is skipped (gloves/knife still change model).
+    // call simply fails once and the paint is skipped (the glove model still changes).
     private const string AttrSigWindows = "48 89 4C 24 ? 53 41 55 41 56";
     private const string AttrSigLinux = "55 48 89 E5 41 57 41 56 41 55 49 89 FD 41 54 53 48 89 F3 48 83 EC ? F3 0F 11 85";
     private static MemoryFunctionVoid<nint, string, float> _setAttr;
@@ -1140,69 +1187,6 @@ public sealed class SleeperEngine
         });
     }
 
-    private static CBasePlayerWeapon FindKnife(CCSPlayerPawn pawn)
-    {
-        var weapons = pawn?.WeaponServices?.MyWeapons;
-        if (weapons == null) return null;
-        foreach (var handle in weapons)
-        {
-            var wep = handle.Value;
-            if (wep != null && wep.IsValid &&
-                (wep.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
-                 wep.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)))
-                return wep;
-        }
-        return null;
-    }
-
-    private void ApplySpecialKnife(CCSPlayerController p, CCSPlayerPawn pawn)
-    {
-        var (_, knifeDefIndex) = ResolveSpecialKnife(_cfg.MoleKnife);
-
-        // Reuse the knife the player already has (swapping it in place avoids racing with a deleted
-        // entity); only give one if they have none.
-        if (FindKnife(pawn) == null) p.GiveNamedItem("weapon_knife");
-
-        _host.AddTimer(0.15f, () =>
-        {
-            try
-            {
-                if (p == null || !p.IsValid || !Alive(p)) return;
-                var currentPawn = P(p);
-                var knife = FindKnife(currentPawn);
-                if (knife == null) { GearLog(p, "knife FAILED: no knife entity found"); return; }
-
-                var item = knife.AttributeManager.Item;
-                var before = item.ItemDefinitionIndex;
-                knife.AcceptInput("ChangeSubclass", value: knifeDefIndex.ToString());
-
-                item.ItemDefinitionIndex = knifeDefIndex;
-                TrySet(() => item.EntityQuality = 3);
-                StampItemId(item, p);
-                item.AttributeList.Attributes.RemoveAll();
-                item.NetworkedDynamicAttributes.Attributes.RemoveAll();
-                TrySet(() => item.Initialized = true);
-                Dirty(knife, "CEconEntity", "m_AttributeManager");
-
-                GearLog(p, $"knife set: {knife.DesignerName} def {before} -> {knifeDefIndex}");
-
-                // Re-deploy so the viewmodel loads the new model (humans only; bots can't run this).
-                if (!p.IsBot)
-                {
-                    p.ExecuteClientCommand("slot1");
-                    _host.AddTimer(0.1f, () =>
-                    {
-                        if (p != null && p.IsValid && Alive(p)) p.ExecuteClientCommand("slot3");
-                    });
-                }
-            }
-            catch (Exception ex)
-            {
-                GearLog(p, $"knife FAILED: {ex.GetType().Name}: {ex.Message}");
-            }
-        });
-    }
-
     private static (ushort defIndex, int paintKit) ResolveRedGloves(string configured)
     {
         var key = configured?.Trim().ToLowerInvariant() ?? "";
@@ -1215,31 +1199,6 @@ public sealed class SleeperEngine
             var s when s.Contains("handwrap") || s.Contains("leather") => (5032, 10053), // Hand Wraps | Slaughter (red)
             var s when s.Contains("brokenfang") => (4725, 10085),  // Broken Fang Gloves | Needle Point (red)
             _ => (5034, 10033)                                     // Specialist Gloves | Crimson Kimono (bright red)
-        };
-    }
-
-    private static (string designer, ushort defIndex) ResolveSpecialKnife(string configured)
-    {
-        var key = configured?.Trim().ToLowerInvariant() ?? "";
-        return key switch
-        {
-            var s when s.Contains("talon") || s.Contains("widowmaker") => ("weapon_knife_talon", 523),
-            var s when s.Contains("kukri") => ("weapon_knife_kukri", 526),
-            var s when s.Contains("butterfly") => ("weapon_knife_butterfly", 515),
-            var s when s.Contains("m9") => ("weapon_knife_m9_bayonet", 508),
-            var s when s.Contains("bayonet") => ("weapon_bayonet", 500),
-            var s when s.Contains("flip") => ("weapon_knife_flip", 505),
-            var s when s.Contains("gut") => ("weapon_knife_gut", 506),
-            var s when s.Contains("skeleton") => ("weapon_knife_skeleton", 525),
-            var s when s.Contains("stiletto") => ("weapon_knife_stiletto", 522),
-            var s when s.Contains("ursus") => ("weapon_knife_ursus", 519),
-            var s when s.Contains("nomad") => ("weapon_knife_nomad", 521),
-            var s when s.Contains("paracord") => ("weapon_knife_paracord", 517),
-            var s when s.Contains("bowie") => ("weapon_knife_survival_bowie", 514),
-            var s when s.Contains("tactical") || s.Contains("huntsman") => ("weapon_knife_tactical", 509),
-            var s when s.Contains("falchion") => ("weapon_knife_falchion", 512),
-            var s when s.Contains("push") || s.Contains("shadow") => ("weapon_knife_push", 516),
-            _ => ("weapon_knife_karambit", 507) // Curved Karambit by default
         };
     }
 
@@ -1260,11 +1219,6 @@ public sealed class SleeperEngine
             bomb?.EmitSound(sound);
         }
         catch { }
-    }
-
-    private static void Emit(CCSPlayerController p, string sound)
-    {
-        try { p.EmitSound(sound); } catch { }
     }
 
     private void Pay(CCSPlayerController p, int amount)
