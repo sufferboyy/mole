@@ -340,9 +340,10 @@ public sealed class SleeperEngine
         _defusing = false;
         _progress = 0;
         _moleWonRound = true;   // suppresses stock panel & renders custom green SLEEPER WINS panel
-        ReleaseDefuser(_mole, P(_mole));
+        var molePawn = P(_mole);
+        ReleaseDefuser(_mole, molePawn);
 
-        // Mark the planted C4 as defused so it stops ticking and updates client HUD/model state
+        // Mark the planted C4 as defused, clear its countdown/explosion timer, and attach the defuser handle
         var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
         if (bomb != null && bomb.IsValid)
         {
@@ -350,10 +351,19 @@ public sealed class SleeperEngine
             bomb.BombTicking = false;
             bomb.BeingDefused = false;
             bomb.DefuseCountDown = 0f;
+            bomb.C4Blow = Server.CurrentTime + 9999f;
+
+            if (molePawn != null && molePawn.IsValid)
+            {
+                bomb.BombDefuser.Raw = molePawn.EntityHandle.Raw;
+                Dirty(bomb, "CPlantedC4", "m_hBombDefuser");
+            }
+
             Dirty(bomb, "CPlantedC4", "m_bBombDefused");
             Dirty(bomb, "CPlantedC4", "m_bBombTicking");
             Dirty(bomb, "CPlantedC4", "m_bBeingDefused");
             Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
+            Dirty(bomb, "CPlantedC4", "m_flC4Blow");
         }
 
         try
@@ -384,8 +394,14 @@ public sealed class SleeperEngine
             }
             catch { }
 
-            // Use CTsWin (8) rather than BombDefused (7): CS2 rejects BombDefused when no CT pawn
-            // completed the +use defuse on CPlantedC4, leaving score 0-0 and replaying Round 1.
+            var proxy = Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault();
+            if (proxy != null && proxy.IsValid)
+            {
+                Dirty(proxy, "CCSGameRulesProxy", "m_bBombDefused");
+                Dirty(proxy, "CCSGameRulesProxy", "m_bBombPlanted");
+            }
+
+            // Award the round win to Counter-Terrorists
             gameRules.TerminateRound(5f, RoundEndReason.CTsWin);
         }
     }
@@ -1175,17 +1191,20 @@ public sealed class SleeperEngine
         if (_guidelinesBlocked)
             GearLog(p, "gloves need blocked item fields. Set \"FollowCS2ServerGuidelines\": false in addons/counterstrikesharp/configs/core.json and restart.");
         GearLog(p, $"gloves set: def {gloveDefIndex}, paint {glovePaintKit}, paintAttrOk={!_setAttrBroken}");
+
+        Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
         unchecked { pawn.EconGlovesChanged++; }
         Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
 
         // Hide the agent's built-in hands (choice 1), otherwise the econ gloves never show.
         // Going through 0 first forces the change to be sent to clients.
         pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},0");
-        _host.AddTimer(0.2f, () =>
+        _host.AddTimer(0.15f, () =>
         {
             if (p == null || !p.IsValid || !Alive(p)) return;
             var pw = P(p);
             if (pw == null || !pw.IsValid) return;
+            Dirty(pw, "CCSPlayerPawn", "m_EconGloves");
             pw.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},1");
         });
     }
