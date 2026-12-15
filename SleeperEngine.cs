@@ -1050,7 +1050,8 @@ public sealed class SleeperEngine
                         var wearable = handle.Value;
                         if (wearable != null && wearable.IsValid)
                         {
-                            wearable.Initialized = true;
+                            wearable.AttributeManager.Item.Initialized = true;
+                            Dirty(wearable, "CEconEntity", "m_AttributeManager");
                         }
                     }
 
