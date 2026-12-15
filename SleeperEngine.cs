@@ -35,11 +35,7 @@ public sealed class SleeperEngine
     private float _lastTick;
     private bool _roundLive;
     private bool _sleeperDefused;
-
-    // Round-end bookkeeping.
-    private bool _roundEnded;            // only round_end sets this
-    private bool _bombDefusedByEngine;   // set when the engine completed the defuse itself
-    private bool _endAttempted;          // guards the manual terminate so it is issued once
+    private bool _roundEnded;
     private int _ctScoreAtWin = -1;
 
     private bool _moleWonRound;
@@ -152,8 +148,6 @@ public sealed class SleeperEngine
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _sleeperDefused = false;
         _roundEnded = false;
-        _bombDefusedByEngine = false;
-        _endAttempted = false;
         _ctScoreAtWin = -1;
         _moleWonRound = false;
         _winPanelHtml = null;
@@ -362,158 +356,85 @@ public sealed class SleeperEngine
             Pay(ct, _cfg.CtHelperReward);
 
         _nextMole = _mole;
-        _moleWonRound = true;   // suppresses the stock subtitle & renders the custom green SLEEPER WINS panel
+        _moleWonRound = true;   // arms Pre hooks for win panel & MVP banner
 
         _sleeperDefused = true;
-        _bombDefusedByEngine = false;
-        _endAttempted = false;
+        _roundEnded = false;
         _ctScoreAtWin = CtScore();
 
-        // Hand the defuse to the engine. It owns the win panel, the MVP card, the music and the CT
-        // point, so nothing is written by hand here. m_bBombTicking is deliberately left alone: clearing
-        // it stops the C4 thinking, and the C4's own think is what completes the defuse. That single
-        // detail is the difference between the panel appearing and not appearing at all.
-        KeepBombDefused();
-        Log($"native defuse requested; ctScore={_ctScoreAtWin}");
+        DefuseBombEntity();
 
-        // Fallback only: if the engine never fires bomb_defused, close the round ourselves.
-        _host.AddTimer(0.4f, FallbackRoundEnd);
-        _host.AddTimer(3.0f, VerifyCtPoint);
+        // Set BombDefused on GameRules while leaving BombPlanted = true and RoundWinStatus = 0.
+        // CS2's CheckWinConditions() sees (m_bBombPlanted && m_bBombDefused), awards +1 CT score,
+        // and calls TerminateRound(5f, BombDefused) natively on the next tick.
+        var rules = Utilities.GetGameRules();
+        if (rules != null)
+        {
+            try { rules.BombDefused = true; } catch { }
+            Log($"CompleteDefuse: planted={rules.BombPlanted} defused={rules.BombDefused} winStatus={rules.RoundWinStatus} ctScore={_ctScoreAtWin}");
+        }
+
+        // Fallback if CheckWinConditions() did not terminate the round (e.g. BombPlanted was already false).
+        _host.AddTimer(0.15f, FinishRoundEnd);
+        _host.AddTimer(0.75f, FinishRoundEnd);
     }
 
-    // The C4 only defuses itself when it believes it is mid-defuse with the countdown already elapsed.
-    // m_hBombDefuser is read-only, so the two writable fields are driven instead, every frame, until the
-    // engine completes the defuse. The engine's own think recomputes m_bBeingDefused from live player
-    // state and the sleeper is a T, so a one-shot write is stomped on the next think.
-    private void KeepBombDefused()
+    private static void DefuseBombEntity()
     {
-        if (!_sleeperDefused) return;
-
         var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
         if (bomb == null) return;
 
-        float len = Math.Max(1f, _cfg.DefuseTime);
-
-        try { bomb.DefuseLength = len; } catch { }
-        try { bomb.ProgressBarTime = (int)MathF.Round(len); } catch { }
-        try { bomb.BeingDefused = true; } catch { }
+        try { bomb.BombDefused = true; } catch { }
+        try { bomb.BombTicking = false; } catch { }
+        try { bomb.BeingDefused = false; } catch { }
         try { bomb.DefuseCountDown = Server.CurrentTime; } catch { }
-
-        Dirty(bomb, "CPlantedC4", "m_flDefuseLength");
-        Dirty(bomb, "CPlantedC4", "m_iProgressBarTime");
+        Dirty(bomb, "CPlantedC4", "m_bBombDefused");
+        Dirty(bomb, "CPlantedC4", "m_bBombTicking");
         Dirty(bomb, "CPlantedC4", "m_bBeingDefused");
         Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
     }
 
-    // Fallback path: writes the defused state outright (including stopping the bomb thinking, which is
-    // fine here because the engine already had its chance) and then closes the round for CTs.
-    private void ForceBombDefused()
+    private void FinishRoundEnd()
     {
+        if (!_sleeperDefused || !_moleWonRound || _roundEnded) return;
+
+        var rules = Utilities.GetGameRules();
+        if (rules == null) return;
+
+        // If RoundWinStatus is already non-zero, the engine has already executed TerminateRound.
+        if (rules.RoundWinStatus != 0) return;
+
+        int now = CtScore();
+        if (now >= 0 && now == _ctScoreAtWin)
+        {
+            Log("engine did not award the point; awarding it manually");
+            AwardCtRoundWin();
+        }
+        else if (now > _ctScoreAtWin)
+        {
+            Log($"point already awarded by the engine ({_ctScoreAtWin} -> {now})");
+        }
+
+        // Do NOT set RoundWinStatus or RoundEndWinnerTeam before TerminateRound:
+        // CS2's TerminateRound aborts immediately if m_iRoundWinStatus != 0.
+        try { rules.BombDefused = true; } catch { }
+        try { rules.BombPlanted = false; } catch { }
+
+        rules.TerminateRound(5f, RoundEndReason.BombDefused);
+        Log($"round terminated for CTs (ctScore={CtScore()})");
+    }
+
+    // Keeps the C4 entity marked defused and non-ticking during the 5s post-round delay.
+    private void HoldDefusedState()
+    {
+        if (!_sleeperDefused) return;
+
         var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
         if (bomb != null)
         {
             try { bomb.BombDefused = true; } catch { }
             try { bomb.BombTicking = false; } catch { }
             try { bomb.BeingDefused = false; } catch { }
-            try { bomb.DefuseCountDown = Server.CurrentTime; } catch { }
-            Dirty(bomb, "CPlantedC4", "m_bBombDefused");
-            Dirty(bomb, "CPlantedC4", "m_bBombTicking");
-            Dirty(bomb, "CPlantedC4", "m_bBeingDefused");
-            Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
-        }
-    }
-
-    private void FallbackRoundEnd()
-    {
-        if (!_sleeperDefused || _endAttempted || _roundEnded) return;
-        _endAttempted = true;
-
-        if (_bombDefusedByEngine)
-        {
-            Log("engine took the defuse; no manual end needed");
-            return;
-        }
-
-        Log("engine never fired bomb_defused; ending the round manually");
-        ForceBombDefused();
-        StampCtWinner();
-
-        var rules = Utilities.GetGameRules();
-        if (rules == null) { Log("FallbackRoundEnd: no game rules"); return; }
-
-        try { rules.BombPlanted = false; } catch { }   // stops the per-frame win-check re-terminate loop
-
-        try
-        {
-            rules.TerminateRound(5f, RoundEndReason.BombDefused);
-            Log("TerminateRound issued");
-        }
-        catch (Exception ex)
-        {
-            Log($"TerminateRound threw: {ex.GetType().Name}: {ex.Message}");
-        }
-
-        // Last resort so the server can never hang on a defused bomb.
-        _host.AddTimer(2.0f, () =>
-        {
-            if (_roundEnded || !_sleeperDefused) return;
-            Log("round still live 2s after terminate; hard fallback");
-            try { Server.ExecuteCommand("mp_restartgame 1"); } catch { }
-        });
-    }
-
-    // TerminateRound grants no score by itself, so the winner is stamped on the rules. This has to be
-    // done before the round end resolves; the game reads it to award the point and pick the panel text.
-    private void StampCtWinner()
-    {
-        var rules = Utilities.GetGameRules();
-        if (rules == null) return;
-
-        try { rules.RoundEndWinnerTeam = 3; } catch { }    // 3 = CT
-        try { rules.RoundWinStatus = 2; } catch { }        // 2 = CT win
-        try { rules.RoundEndReason = (int)RoundEndReason.BombDefused; } catch { }
-        try { rules.RoundWinReason = (int)RoundEndReason.BombDefused; } catch { }
-        try { rules.RoundEndMessage = "#SFUI_Notice_Bomb_Defused"; } catch { }
-        try { rules.RoundEndNoMusic = false; } catch { }
-    }
-
-    // Runs 3s after the win. If the round ended and the score never moved, the winner stamp was not
-    // honoured, so the point is written directly. Written after the end, so it can never double-count.
-    private void VerifyCtPoint()
-    {
-        if (!_sleeperDefused) return;
-
-        int now = CtScore();
-        if (now > _ctScoreAtWin)
-        {
-            Log($"CT point granted by the engine ({_ctScoreAtWin} -> {now})");
-            return;
-        }
-
-        if (!_roundEnded)
-        {
-            _host.AddTimer(2.0f, VerifyCtPoint);
-            return;
-        }
-
-        Log("round ended with no CT point; writing it directly");
-        AwardCtRoundWin();
-    }
-
-    // Re-assert while the round resolves. Only the winner stamp is touched: the defuse nudge stops as
-    // soon as the engine has taken the defuse, and BombTicking is never cleared here.
-    private void HoldDefusedState()
-    {
-        if (!_sleeperDefused) return;
-
-        if (!_roundEnded && !_bombDefusedByEngine) KeepBombDefused();
-        if (_roundEnded) return;
-
-        var rules = Utilities.GetGameRules();
-        if (rules != null && rules.RoundEndWinnerTeam != 3)
-        {
-            try { rules.RoundEndWinnerTeam = 3; } catch { }
-            try { rules.RoundWinStatus = 2; } catch { }
         }
     }
 
@@ -533,7 +454,6 @@ public sealed class SleeperEngine
         catch { return -1; }
     }
 
-    // TerminateRound grants no score, so a missing point is written to the team manager directly.
     private static void AwardCtRoundWin()
     {
         var ct = FindCtTeam();
@@ -550,7 +470,7 @@ public sealed class SleeperEngine
     }
 
     // Default music kit forced onto round_mvp (1 = Valve, Counter-Strike 2). Overwriting the field
-    // replaces the winner's equipped kit, so their own track does not play underneath.
+    // replaces the winner's equipped kit, so their track does not play underneath.
     private const long DefaultMusicKit = 1;
 
     private static void SetPlayerName(CCSPlayerController p, string name)
@@ -767,13 +687,9 @@ public sealed class SleeperEngine
     {
         _roundLive = false;
 
-        // The sleeper's own win already paid out and drove the defuse; don't charge the penalty.
-        // This does NOT mean the round has ended, so the fallback must stay armed.
         if (_sleeperDefused)
         {
-            _bombDefusedByEngine = true;
-            Log("bomb_defused fired from the engine; stamping the CT winner");
-            StampCtWinner();   // the engine's own round end is already scheduled at this point
+            Log("bomb_defused fired from the engine");
             return HookResult.Continue;
         }
 
@@ -1234,9 +1150,6 @@ public sealed class SleeperEngine
                $"<font class='fontSize-s' color='#b0b0b0'>{progress:0.0}s</font>";
     }
 
-    // Set to false once everything is confirmed working.
-    // static readonly rather than const: a const makes "if (!DebugLogging) return;" a constant
-    // condition, which the compiler reports as unreachable code (CS0162) while it is true.
     private static readonly bool DebugLogging = true;
 
     private static void Log(string msg)
@@ -1263,9 +1176,6 @@ public sealed class SleeperEngine
     }
 
     // ---- econ attribute helper ----
-    // CS2 has no managed way to add item attributes, so this calls the engine's
-    // CAttributeList::SetOrAddAttributeValueByName directly. If a CS2 update breaks the signature the
-    // call simply fails once and the paint is skipped (the glove model still changes).
     private const string AttrSigWindows = "48 89 4C 24 ? 53 41 55 41 56";
     private const string AttrSigLinux = "55 48 89 E5 41 57 41 56 41 55 49 89 FD 41 54 53 48 89 F3 48 83 EC ? F3 0F 11 85";
     private static MemoryFunctionVoid<nint, string, float> _setAttr;
@@ -1287,9 +1197,6 @@ public sealed class SleeperEngine
         }
     }
 
-    // CounterStrikeSharp blocks some econ fields by default ("FollowCS2ServerGuidelines" in core.json):
-    // item id low/high, account id, quality and "initialized". Each is set in its own guarded call so a
-    // blocked field never aborts the rest, and the flag below lets us tell the server owner why.
     private static bool _guidelinesBlocked;
 
     private static void TrySet(Action set)
@@ -1316,7 +1223,6 @@ public sealed class SleeperEngine
     {
         var (gloveDefIndex, glovePaintKit) = ResolveRedGloves(_cfg.MoleGloves);
 
-        // Gloves live on the pawn's own EconGloves item (not a wearable entity).
         var item = pawn.EconGloves;
         item.NetworkedDynamicAttributes.Attributes.RemoveAll();
         item.AttributeList.Attributes.RemoveAll();
@@ -1341,8 +1247,6 @@ public sealed class SleeperEngine
         Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
         Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
 
-        // Hide the agent's built-in hands (choice 1), otherwise the econ gloves never show.
-        // Going through 0 first forces the change to be sent to clients.
         pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},0");
         _host.AddTimer(0.2f, () =>
         {
@@ -1358,13 +1262,13 @@ public sealed class SleeperEngine
         var key = configured?.Trim().ToLowerInvariant() ?? "";
         return key switch
         {
-            var s when s.Contains("sport") => (5030, 10075),       // Sport Gloves | Scarlet Shamagh (red)
-            var s when s.Contains("moto") => (5033, 10079),        // Moto Gloves | Blood Pressure (red)
-            var s when s.Contains("slick") || s.Contains("driver") => (5031, 10069), // Driver Gloves | Rezan the Red
-            var s when s.Contains("bloodhound") => (5027, 10006),  // Bloodhound Gloves | Crimson Web
-            var s when s.Contains("handwrap") || s.Contains("leather") => (5032, 10053), // Hand Wraps | Slaughter (red)
-            var s when s.Contains("brokenfang") => (4725, 10085),  // Broken Fang Gloves | Needle Point (red)
-            _ => (5034, 10033)                                     // Specialist Gloves | Crimson Kimono (bright red)
+            var s when s.Contains("sport") => (5030, 10075),
+            var s when s.Contains("moto") => (5033, 10079),
+            var s when s.Contains("slick") || s.Contains("driver") => (5031, 10069),
+            var s when s.Contains("bloodhound") => (5027, 10006),
+            var s when s.Contains("handwrap") || s.Contains("leather") => (5032, 10053),
+            var s when s.Contains("brokenfang") => (4725, 10085),
+            _ => (5034, 10033)
         };
     }
 
