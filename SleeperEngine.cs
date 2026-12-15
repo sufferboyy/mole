@@ -263,6 +263,7 @@ public sealed class SleeperEngine
         if (_moleWonRound)
         {
             DrawMoleWinPanel();
+            KeepBombDefused();
             return;
         }
 
@@ -360,7 +361,8 @@ public sealed class SleeperEngine
 
         // Hand the defuse to the engine rather than writing the outcome ourselves. Its own Defuse()
         // awards the CT point, fires bomb_defused, sets the defused state and terminates the round.
-        TriggerNativeDefuse();
+        KeepBombDefused();
+        Log($"native defuse requested: now={Server.CurrentTime:0.00}");
 
         // Fallback: if the engine ignored it, force the outcome so the round still resolves.
         _host.AddTimer(0.35f, () =>
@@ -373,33 +375,30 @@ public sealed class SleeperEngine
         });
     }
 
-    // The bomb only defuses itself when it thinks it is mid-defuse (m_bBeingDefused) with a defuser set
-    // and m_flDefuseCountDown already elapsed. Writing that state makes the engine call Defuse() on its
-    // next think, exactly like a real CT defuse. m_bBombTicking is left alone: clearing it stops the
-    // bomb thinking, which is what previously stopped the defuse from ever happening.
-    private void TriggerNativeDefuse()
+    // The bomb only defuses itself when it thinks it is mid-defuse with the countdown already elapsed.
+    // m_hBombDefuser is read-only through CSSharp, so the defuser handle cannot be written and the state
+    // is driven by the two fields that are writable. It has to be re-applied every frame: the engine's
+    // own think recomputes m_bBeingDefused from live player state, and the sleeper is a T, so a one-shot
+    // write is reset on the next think. m_bBombTicking is left alone because clearing it stops the bomb
+    // thinking, which is what previously prevented the defuse from happening at all.
+    private void KeepBombDefused()
     {
-        var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
-        if (bomb == null) { Log("TriggerNativeDefuse: no planted_c4 found"); return; }
+        if (!_sleeperDefused || _engineEndedRound) return;
 
-        var pawn = P(_mole);
+        var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
+        if (bomb == null) return;
+
         float len = Math.Max(1f, _cfg.DefuseTime);
 
-        if (pawn != null) { try { bomb.BombDefuser = pawn; } catch { } }
         try { bomb.DefuseLength = len; } catch { }
         try { bomb.ProgressBarTime = (int)MathF.Round(len); } catch { }
-        try { bomb.LastDefuseTime = Server.CurrentTime; } catch { }
         try { bomb.BeingDefused = true; } catch { }
         try { bomb.DefuseCountDown = Server.CurrentTime; } catch { }
 
-        Dirty(bomb, "CPlantedC4", "m_hBombDefuser");
         Dirty(bomb, "CPlantedC4", "m_flDefuseLength");
         Dirty(bomb, "CPlantedC4", "m_iProgressBarTime");
-        Dirty(bomb, "CPlantedC4", "m_fLastDefuseTime");
         Dirty(bomb, "CPlantedC4", "m_bBeingDefused");
         Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
-
-        Log($"native defuse requested: now={Server.CurrentTime:0.00} countdown={bomb.DefuseCountDown:0.00} ticking={bomb.BombTicking} beingDefused={bomb.BeingDefused}");
     }
 
     // Manual fallback only: writes the defused state outright and clears the planted flag.
