@@ -38,7 +38,7 @@ public sealed class SleeperEngine
     private bool _moleWonRound;
     private CCSPlayerController _maskedMole;
     private string _maskedMoleOriginalName;
-    private readonly Dictionary<int, float> _duckCmdAt = new();
+    private ushort _maskedMoleOriginalMusicId;
 
     private readonly List<string> _intelSuspects = new();
     private bool _rolesAssigned;
@@ -374,8 +374,20 @@ public sealed class SleeperEngine
 
         _nextMole = _mole;
 
-        // CSRoundEnd_BombDefused = 7 in CS2 (CSSharp's RoundEndReason.BombDefused maps to 16 / GameCommencing)
-        Utilities.GetGameRules()?.TerminateRound(5f, (RoundEndReason)7);
+        var gameRules = Utilities.GetGameRules();
+        if (gameRules != null)
+        {
+            try
+            {
+                gameRules.BombDefused = true;
+                gameRules.BombPlanted = false;
+            }
+            catch { }
+
+            // Use CTWin (8) rather than BombDefused (7): CS2 rejects BombDefused when no CT pawn
+            // completed the +use defuse on CPlantedC4, leaving score 0-0 and replaying Round 1.
+            gameRules.TerminateRound(5f, RoundEndReason.CTWin);
+        }
     }
 
     private static void SetPlayerName(CCSPlayerController p, string name)
@@ -400,6 +412,20 @@ public sealed class SleeperEngine
             Utilities.SetStateChanged(_maskedMole, "CBasePlayerController", "m_steamID");
         }
         _maskedMoleOriginalSteamId = 0;
+
+        if (_maskedMole != null && _maskedMole.IsValid && _maskedMoleOriginalMusicId != 0)
+        {
+            try
+            {
+                if (_maskedMole.InventoryServices != null)
+                {
+                    _maskedMole.InventoryServices.MusicID = _maskedMoleOriginalMusicId;
+                    Utilities.SetStateChanged(_maskedMole, "CCSPlayerController", "m_pInventoryServices");
+                }
+            }
+            catch { }
+        }
+        _maskedMoleOriginalMusicId = 0;
 
         _maskedMole = null;
         _maskedMoleOriginalName = null;
@@ -455,23 +481,12 @@ public sealed class SleeperEngine
                     Dirty(pawn, "CBasePlayerPawn", "m_pMovementServices");
                 }
             }
-
-            var now = Server.CurrentTime;
-            bool holding = (who.Buttons & PlayerButtons.Duck) != 0;
-            if (!holding && (!_duckCmdAt.TryGetValue(who.Slot, out var last) || now - last > 0.1f))
-            {
-                who.ExecuteClientCommand("+duck");
-                _duckCmdAt[who.Slot] = now;
-            }
         }
         catch { }
     }
 
     private void ReleaseDefuser(CCSPlayerController who, CCSPlayerPawn pawn)
     {
-        try { if (who != null && who.IsValid) who.ExecuteClientCommand("-duck"); } catch { }
-        if (who != null) _duckCmdAt.Remove(who.Slot);
-
         if (pawn == null) return;
         try
         {
@@ -542,13 +557,25 @@ public sealed class SleeperEngine
         e.Userid = _mole;
         e.Reason = 3;       // "defused the bomb"
         e.Musickitid = 0;   // silence the winner's equipped music kit so only default round music plays
+        e.Nomusic = 0;
 
-        // Mask identity: name now, avatar via SteamID.
+        // Mask identity & equipped music kit: name now, avatar via SteamID, music kit via InventoryServices.
         if (_maskedMole == null)
         {
             _maskedMole = _mole;
             _maskedMoleOriginalName = _mole.PlayerName;
             SetPlayerName(_mole, "Unidentified Sleeper");
+
+            try
+            {
+                if (_mole.InventoryServices != null && _mole.InventoryServices.MusicID != 0)
+                {
+                    _maskedMoleOriginalMusicId = _mole.InventoryServices.MusicID;
+                    _mole.InventoryServices.MusicID = 0;
+                    Utilities.SetStateChanged(_mole, "CCSPlayerController", "m_pInventoryServices");
+                }
+            }
+            catch { }
 
             if (MaskMvpAvatar)
             {
@@ -701,6 +728,7 @@ public sealed class SleeperEngine
 
     private HookResult OnRoundEnd(EventRoundEnd e, GameEventInfo info)
     {
+        Log($"round_end hook fired: winner={e.Winner}, reason={e.Reason}");
         _roundLive = false;
         _defusing = false;
 
@@ -717,7 +745,7 @@ public sealed class SleeperEngine
         if (_mole != null && slot == _mole.Slot) _mole = null;
         if (_nextMole != null && slot == _nextMole.Slot) _nextMole = null;
         if (_decoy != null && slot == _decoy.Slot) _decoy = null;
-        if (_maskedMole != null && slot == _maskedMole.Slot) { _maskedMole = null; _maskedMoleOriginalName = null; }
+        if (_maskedMole != null && slot == _maskedMole.Slot) { _maskedMole = null; _maskedMoleOriginalName = null; _maskedMoleOriginalMusicId = 0; }
 
         _suspectVotes.Remove(slot);
         foreach (var key in _suspectVotes.Where(kv => kv.Value == slot).Select(kv => kv.Key).ToList())
@@ -1148,7 +1176,6 @@ public sealed class SleeperEngine
             GearLog(p, "gloves need blocked item fields. Set \"FollowCS2ServerGuidelines\": false in addons/counterstrikesharp/configs/core.json and restart.");
         GearLog(p, $"gloves set: def {gloveDefIndex}, paint {glovePaintKit}, paintAttrOk={!_setAttrBroken}");
         unchecked { pawn.EconGlovesChanged++; }
-        Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
         Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
 
         // Hide the agent's built-in hands (choice 1), otherwise the econ gloves never show.
