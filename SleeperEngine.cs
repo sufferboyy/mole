@@ -1018,7 +1018,9 @@ public sealed class SleeperEngine
     }
 
     // Set to false once everything is confirmed working.
-    private const bool DebugLogging = true;
+    // static readonly rather than const: a const makes "if (!DebugLogging) return;" a constant
+    // condition, which the compiler reports as unreachable code (CS0162) while it is true.
+    private static readonly bool DebugLogging = true;
 
     private static void Log(string msg)
     {
