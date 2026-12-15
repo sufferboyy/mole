@@ -37,6 +37,8 @@ public sealed class SleeperEngine
     private bool _sleeperDefused;
     private bool _roundEnded;
     private int _ctScoreAtWin = -1;
+    private int _sleeperCtBonus;
+    private int _bonusGamePhase = -1;
 
     private bool _moleWonRound;
     private CCSPlayerController _maskedMole;
@@ -134,6 +136,14 @@ public sealed class SleeperEngine
     private HookResult OnRoundStart(EventRoundStart e, GameEventInfo info)
     {
         RestoreMaskedMoleName();
+
+        var rules = Utilities.GetGameRules();
+        int currentPhase = rules?.GamePhase ?? 2;
+        if (rules == null || rules.WarmupPeriod || rules.TotalRoundsPlayed == 0 || currentPhase != _bonusGamePhase)
+        {
+            _sleeperCtBonus = 0;
+            _bonusGamePhase = currentPhase;
+        }
 
         if (_pendingMode.HasValue && _pendingMode.Value != _mode)
         {
@@ -364,14 +374,20 @@ public sealed class SleeperEngine
 
         DefuseBombEntity();
 
+        // Keep BombPlanted = true and RoundWinStatus = 0 while setting BombDefused = true.
+        // CS2's CheckWinConditions() sees (m_bBombPlanted && m_bBombDefused), natively records
+        // the CT win in its internal score history, increments TotalRoundsPlayed, and calls
+        // TerminateRound(5f, BombDefused) on the next tick.
         var rules = Utilities.GetGameRules();
         if (rules != null)
         {
+            try { rules.BombPlanted = true; } catch { }
             try { rules.BombDefused = true; } catch { }
             Log($"CompleteDefuse: planted={rules.BombPlanted} defused={rules.BombDefused} winStatus={rules.RoundWinStatus} rounds={rules.TotalRoundsPlayed} ctScore={_ctScoreAtWin}");
         }
 
-        _host.AddTimer(0.15f, FinishRoundEnd);
+        // Fallback if CheckWinConditions() did not run (e.g. custom server convars).
+        _host.AddTimer(0.25f, FinishRoundEnd);
         _host.AddTimer(0.75f, FinishRoundEnd);
     }
 
@@ -397,16 +413,17 @@ public sealed class SleeperEngine
         var rules = Utilities.GetGameRules();
         if (rules == null) return;
 
-        // If RoundWinStatus is already non-zero, TerminateRound has already executed.
+        // If RoundWinStatus is already non-zero, CheckWinConditions() / TerminateRound already ran natively.
         if (rules.RoundWinStatus != 0) return;
 
         int now = CtScore();
         if (now >= 0 && now == _ctScoreAtWin)
         {
+            _bonusGamePhase = rules.GamePhase;
+            _sleeperCtBonus++;
             AwardCtRoundWin(rules);
         }
 
-        // Advance CS2's internal round counters so the next round progresses instead of replaying Round 1.
         try
         {
             int roundIdx = rules.TotalRoundsPlayed;
@@ -429,7 +446,7 @@ public sealed class SleeperEngine
         try { rules.BombPlanted = false; } catch { }
 
         rules.TerminateRound(5f, RoundEndReason.BombDefused);
-        Log($"round terminated for CTs (totalRounds={rules.TotalRoundsPlayed}, ctScore={CtScore()})");
+        Log($"fallback round terminated for CTs (totalRounds={rules.TotalRoundsPlayed}, ctScore={CtScore()}, bonus={_sleeperCtBonus})");
     }
 
     // Keeps the C4 entity marked defused and non-ticking during the 5s post-round delay.
@@ -462,8 +479,6 @@ public sealed class SleeperEngine
         catch { return -1; }
     }
 
-    // Updates both the active half score and total score on CCSTeam so CS2's end-of-round score
-    // recalculation preserves the CT point on subsequent rounds.
     private static void AwardCtRoundWin(CCSGameRules rules)
     {
         var ct = FindCtTeam();
@@ -493,9 +508,42 @@ public sealed class SleeperEngine
             int phaseTotal = ct.ScoreFirstHalf + ct.ScoreSecondHalf + ct.ScoreOvertime;
             ct.Score = Math.Max(before + 1, phaseTotal);
             Dirty(ct, "CTeam", "m_iScore");
-            Log($"CT score awarded: {before} -> {ct.Score} (1st={ct.ScoreFirstHalf}, 2nd={ct.ScoreSecondHalf}, OT={ct.ScoreOvertime})");
+            Log($"CT score awarded: {before} -> {ct.Score}");
         }
         catch (Exception ex) { Log($"AwardCtRoundWin FAILED: {ex.GetType().Name}: {ex.Message}"); }
+    }
+
+    // If the fallback path was used, CS2's internal round counter lacks _sleeperCtBonus and overwrites
+    // the active half score on the next regular round end; re-apply the missing Sleeper point(s) here.
+    private static void EnsureCtBonusApplied(CCSGameRules rules, int bonus)
+    {
+        if (bonus <= 0) return;
+        var ct = FindCtTeam();
+        if (ct == null) return;
+
+        try
+        {
+            int phase = rules?.GamePhase ?? 2;
+            if (phase == 3)
+            {
+                ct.ScoreSecondHalf += bonus;
+                Dirty(ct, "CCSTeam", "m_scoreSecondHalf");
+            }
+            else if (phase == 4)
+            {
+                ct.ScoreOvertime += bonus;
+                Dirty(ct, "CCSTeam", "m_scoreOvertime");
+            }
+            else
+            {
+                ct.ScoreFirstHalf += bonus;
+                Dirty(ct, "CCSTeam", "m_scoreFirstHalf");
+            }
+
+            ct.Score = ct.ScoreFirstHalf + ct.ScoreSecondHalf + ct.ScoreOvertime;
+            Dirty(ct, "CTeam", "m_iScore");
+        }
+        catch { }
     }
 
     // Default music kit forced onto round_mvp (1 = Valve, Counter-Strike 2). Overwriting the field
@@ -838,6 +886,16 @@ public sealed class SleeperEngine
         _roundLive = false;
         _defusing = false;
         _roundEnded = true;
+
+        if (_sleeperCtBonus > 0 && !_sleeperDefused)
+        {
+            _host.AddTimer(0.05f, () =>
+            {
+                var rules = Utilities.GetGameRules();
+                if (rules != null && !rules.WarmupPeriod && rules.GamePhase == _bonusGamePhase)
+                    EnsureCtBonusApplied(rules, _sleeperCtBonus);
+            });
+        }
 
         if (_cfg.Persist && Alive(_mole)) _nextMole = _mole;
         else _nextMole = null;
