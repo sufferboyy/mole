@@ -384,9 +384,9 @@ public sealed class SleeperEngine
             }
             catch { }
 
-            // Use CTWin (8) rather than BombDefused (7): CS2 rejects BombDefused when no CT pawn
+            // Use CTsWin (8) rather than BombDefused (7): CS2 rejects BombDefused when no CT pawn
             // completed the +use defuse on CPlantedC4, leaving score 0-0 and replaying Round 1.
-            gameRules.TerminateRound(5f, RoundEndReason.CTWin);
+            gameRules.TerminateRound(5f, RoundEndReason.CTsWin);
         }
     }
 
