@@ -87,7 +87,7 @@ public sealed class SleeperEngine
     public void QueueMode(SleeperMode mode)
     {
         _pendingMode = mode;
-        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Ruleset queued: {Yellow}{mode.ToString().ToLower()}{Default}. Applies next round.");
+        Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset queued: {Yellow}{mode.ToString().ToLower()}{Default}. Applies next round.");
     }
 
     private void CmdMode(CCSPlayerController p, CommandInfo info)
@@ -123,7 +123,7 @@ public sealed class SleeperEngine
         }
 
         _pendingMode = target;
-        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Ruleset queued: {Yellow}{arg}{Default}. Applies next round.");
+        Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset queued: {Yellow}{arg}{Default}. Applies next round.");
     }
 
     // ---------- round flow ----------
@@ -138,7 +138,7 @@ public sealed class SleeperEngine
             _cfg.ApplyModePreset(_mode);
             SleeperConfig.Save(_host.ModuleDirectory, _cfg);
             _pendingMode = null;
-            Server.PrintToChatAll($" {Green}[SLEEPER]{Default} Ruleset is now {Yellow}{_mode.ToString().ToLowerInvariant()}{Default}.");
+            Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset is now {Yellow}{_mode.ToString().ToLowerInvariant()}{Default}.");
         }
 
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
@@ -207,12 +207,12 @@ public sealed class SleeperEngine
         _lastMoleId = _mole.SteamID;
         Gear(_mole);
 
-        _mole.PrintToChat($" {Green}[SLEEPER]{Default} You are the {Red}SLEEPER{Default}. Hold {Yellow}E{Default} on the bomb.");
+        _mole.PrintToChat($" {Green}[Game]{Default} You are the {Red}SLEEPER{Default}. Hold {Yellow}E{Default} on the bomb.");
         if (_streak > 0)
         {
-            _mole.PrintToChat($" {Green}[SLEEPER]{Default} You survived. Streak: {_streak}.");
+            _mole.PrintToChat($" {Green}[Game]{Default} You survived. Streak: {_streak}.");
             if (_streak >= 3) Server.PrintToChatAll(
-                $" {Green}[SLEEPER]{Default} {Yellow}{_mole.PlayerName}{Default} is on a {_streak}-round sleeper streak.");
+                $" {Green}[Game]{Default} {Yellow}{_mole.PlayerName}{Default} is on a {_streak}-round sleeper streak.");
         }
 
         var decoyPool = ts.Where(p => p.Slot != _mole.Slot).ToList();
@@ -546,7 +546,7 @@ public sealed class SleeperEngine
         if (Alive(_mole))
         {
             Pay(_mole, -_cfg.MoleFailPenalty);
-            Server.PrintToChatAll($" {Green}[SLEEPER]{Default} A CT beat the sleeper, {Yellow}{_mole.PlayerName}{Default}, to it.");
+            Server.PrintToChatAll($" {Green}[Game]{Default} A CT beat the sleeper, {Yellow}{_mole.PlayerName}{Default}, to it.");
         }
         _roundLive = false;
         return HookResult.Continue;
@@ -557,7 +557,7 @@ public sealed class SleeperEngine
         if (Alive(_mole))
         {
             Pay(_mole, -_cfg.MoleFailPenalty);
-            Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The sleeper was {Yellow}{_mole.PlayerName}{Default}. They failed.");
+            Server.PrintToChatAll($" {Green}[Game]{Default} The sleeper was {Yellow}{_mole.PlayerName}{Default}. They failed.");
         }
         _roundLive = false;
         return HookResult.Continue;
@@ -595,7 +595,7 @@ public sealed class SleeperEngine
         if (wasMarkedSuspect && killer != null && killer.IsValid && killer.TeamNum == 2 && killer.Slot != victim.Slot)
         {
             Pay(killer, 3300);
-            killer.PrintToChat($" {Green}[SLEEPER]{Default} Suspect eliminated — teamkill penalty refunded.");
+            killer.PrintToChat($" {Green}[Game]{Default} Suspect eliminated — teamkill penalty refunded.");
         }
 
         if (victim.TeamNum == 2)
@@ -610,7 +610,7 @@ public sealed class SleeperEngine
         if (_decoy != null && victim.Slot == _decoy.Slot) _decoy = null;
 
         if (_cfg.RevealToSpectators && _mole != null)
-            victim.PrintToChat($" {Green}[SLEEPER]{Default} Spectating: the sleeper is {Yellow}{_mole.PlayerName}{Default}.");
+            victim.PrintToChat($" {Green}[Game]{Default} Spectating: the sleeper is {Yellow}{_mole.PlayerName}{Default}.");
 
         if (_mole == null || victim.Slot != _mole.Slot) return HookResult.Continue;
 
@@ -619,7 +619,7 @@ public sealed class SleeperEngine
         if (killer != null && killer.TeamNum == 2 && killer.Slot != _mole.Slot)
         {
             Pay(killer, _cfg.HunterReward);
-            killer.PrintToChat($" {Green}[SLEEPER]{Default} You found the sleeper. +${_cfg.HunterReward}");
+            killer.PrintToChat($" {Green}[Game]{Default} You found the sleeper. +${_cfg.HunterReward}");
 
             if (_mode == SleeperMode.Infected && _cfg.InfectionEnabled && _infections < _cfg.MaxInfections)
             {
@@ -631,13 +631,13 @@ public sealed class SleeperEngine
                     _infections++;
                     Gear(killer);
                     killer.PrintToChat($" {Red}[INFECTED]{Default} The role is yours now. You are the sleeper.");
-                    Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The sleeper has passed to another T.");
+                    Server.PrintToChatAll($" {Green}[Game]{Default} The sleeper has passed to another T.");
                 });
                 return HookResult.Continue;
             }
         }
 
-        Server.PrintToChatAll($" {Green}[SLEEPER]{Default} The sleeper, {Yellow}{_mole.PlayerName}{Default}, is down. " +
+        Server.PrintToChatAll($" {Green}[Game]{Default} The sleeper, {Yellow}{_mole.PlayerName}{Default}, is down. " +
                               $"{LightBlue}CTs must defuse themselves.");
         return HookResult.Continue;
     }
@@ -723,7 +723,7 @@ public sealed class SleeperEngine
         if (p != null && p.IsValid)
         {
             foreach (var line in lines)
-                p.PrintToChat($" {Green}[SLEEPER]{Default} {line}");
+                p.PrintToChat($" {Green}[Game]{Default} {line}");
         }
         else
         {
@@ -748,23 +748,23 @@ public sealed class SleeperEngine
 
         if (!_rolesAssigned)
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} Intel is not ready yet.");
+            p.PrintToChat($" {Green}[Game]{Default} Intel is not ready yet.");
             return;
         }
 
         if (Server.CurrentTime < _jamUntil)
         {
-            p.PrintToChat($" {Red}[SLEEPER]{Default} Signal jammed.");
+            p.PrintToChat($" {Red}[Game]{Default} Signal jammed.");
             return;
         }
 
         if (_intelSuspects.Count == 0)
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} No sleeper detected this round.");
+            p.PrintToChat($" {Green}[Game]{Default} No sleeper detected this round.");
             return;
         }
 
-        p.PrintToChat($" {Green}[SLEEPER]{Default} Suspects:");
+        p.PrintToChat($" {Green}[Game]{Default} Suspects:");
         foreach (var name in _intelSuspects)
             p.PrintToChat($"   - {Yellow}{name}{Default}");
     }
@@ -775,7 +775,7 @@ public sealed class SleeperEngine
 
         if (!_rolesAssigned)
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} Drone is not ready yet.");
+            p.PrintToChat($" {Green}[Game]{Default} Drone is not ready yet.");
             return;
         }
 
@@ -783,7 +783,7 @@ public sealed class SleeperEngine
         if (now < _droneCooldownUntil)
         {
             int rem = (int)MathF.Ceiling(_droneCooldownUntil - now);
-            p.PrintToChat($" {Green}[SLEEPER]{Default} Drone is on cooldown ({rem}s remaining).");
+            p.PrintToChat($" {Green}[Game]{Default} Drone is on cooldown ({rem}s remaining).");
             return;
         }
 
@@ -791,18 +791,18 @@ public sealed class SleeperEngine
 
         if (now < _jamUntil)
         {
-            p.PrintToChat($" {Red}[SLEEPER]{Default} Signal jammed.");
+            p.PrintToChat($" {Red}[Game]{Default} Signal jammed.");
             return;
         }
 
         if (_mole == null || !Alive(_mole))
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} Sleeper is deceased.");
+            p.PrintToChat($" {Green}[Game]{Default} Sleeper is deceased.");
             return;
         }
 
         var place = FormatPlaceName(P(_mole)?.LastPlaceName);
-        p.PrintToChat($" {Green}[SLEEPER]{Default} Sleeper spotted near {Yellow}{place}{Default}.");
+        p.PrintToChat($" {Green}[Game]{Default} Sleeper spotted near {Yellow}{place}{Default}.");
     }
 
     private void CmdJam(CCSPlayerController p, CommandInfo info)
@@ -811,13 +811,13 @@ public sealed class SleeperEngine
 
         if (!_roundLive || !_rolesAssigned)
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} Jammer is not ready yet.");
+            p.PrintToChat($" {Green}[Game]{Default} Jammer is not ready yet.");
             return;
         }
 
         if (!Alive(p))
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} You must be alive to use the jammer.");
+            p.PrintToChat($" {Green}[Game]{Default} You must be alive to use the jammer.");
             return;
         }
 
@@ -825,7 +825,7 @@ public sealed class SleeperEngine
         if (now < _jamCooldownUntil)
         {
             int rem = (int)MathF.Ceiling(_jamCooldownUntil - now);
-            p.PrintToChat($" {Green}[SLEEPER]{Default} Jammer is on cooldown ({rem}s remaining).");
+            p.PrintToChat($" {Green}[Game]{Default} Jammer is on cooldown ({rem}s remaining).");
             return;
         }
 
@@ -833,7 +833,7 @@ public sealed class SleeperEngine
         _jamUntil = now + 10f;
 
         foreach (var t in Utilities.GetPlayers().Where(x => x != null && x.IsValid && x.TeamNum == 2))
-            t.PrintToChat($" {Green}[SLEEPER]{Default} {Yellow}{p.PlayerName}{Default} activated the jammer! CT intel and drone blocked for 10s.");
+            t.PrintToChat($" {Green}[Game]{Default} {Yellow}{p.PlayerName}{Default} activated the jammer! CT intel and drone blocked for 10s.");
     }
 
     private void CmdSuspect(CCSPlayerController p, CommandInfo info)
@@ -842,13 +842,13 @@ public sealed class SleeperEngine
 
         if (!_roundLive)
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} Suspect voting is only active during a live round.");
+            p.PrintToChat($" {Green}[Game]{Default} Suspect voting is only active during a live round.");
             return;
         }
 
         if (!Alive(p))
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} Only alive Terrorists can vote.");
+            p.PrintToChat($" {Green}[Game]{Default} Only alive Terrorists can vote.");
             return;
         }
 
@@ -856,9 +856,9 @@ public sealed class SleeperEngine
         if (string.IsNullOrWhiteSpace(query))
         {
             if (_markedSuspect != null && _markedSuspect.IsValid)
-                p.PrintToChat($" {Green}[SLEEPER]{Default} Current suspect: {Yellow}{_markedSuspect.PlayerName}{Default}. Usage: !suspect <name>");
+                p.PrintToChat($" {Green}[Game]{Default} Current suspect: {Yellow}{_markedSuspect.PlayerName}{Default}. Usage: !suspect <name>");
             else
-                p.PrintToChat($" {Green}[SLEEPER]{Default} Usage: !suspect <player name>");
+                p.PrintToChat($" {Green}[Game]{Default} Usage: !suspect <player name>");
             return;
         }
 
@@ -872,20 +872,20 @@ public sealed class SleeperEngine
 
         if (matches.Count == 0)
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} No alive Terrorist matches \"{query}\".");
+            p.PrintToChat($" {Green}[Game]{Default} No alive Terrorist matches \"{query}\".");
             return;
         }
 
         if (matches.Count > 1)
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} Multiple Terrorists match \"{query}\". Be more specific.");
+            p.PrintToChat($" {Green}[Game]{Default} Multiple Terrorists match \"{query}\". Be more specific.");
             return;
         }
 
         var target = matches[0];
         if (target.Slot == p.Slot)
         {
-            p.PrintToChat($" {Green}[SLEEPER]{Default} You cannot vote for yourself.");
+            p.PrintToChat($" {Green}[Game]{Default} You cannot vote for yourself.");
             return;
         }
 
@@ -895,7 +895,7 @@ public sealed class SleeperEngine
         int votes = _suspectVotes.Values.Count(s => s == target.Slot);
 
         foreach (var t in aliveTs)
-            t.PrintToChat($" {Green}[SLEEPER]{Default} {Yellow}{p.PlayerName}{Default} suspects {Yellow}{target.PlayerName}{Default} ({votes}/{needed}).");
+            t.PrintToChat($" {Green}[Game]{Default} {Yellow}{p.PlayerName}{Default} suspects {Yellow}{target.PlayerName}{Default} ({votes}/{needed}).");
 
         RecalculateSuspect(announce: true);
     }
