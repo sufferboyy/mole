@@ -1006,30 +1006,64 @@ public sealed class SleeperEngine
 
         try
         {
+            if (!string.IsNullOrWhiteSpace(_cfg.MoleGloves))
+            {
+                p.GiveNamedItem(_cfg.MoleGloves);
+            }
+
             if (!string.IsNullOrWhiteSpace(_cfg.MoleKnife))
             {
+                CBasePlayerWeapon oldKnife = null;
                 var weapons = pawn.WeaponServices?.MyWeapons;
                 if (weapons != null)
                 {
-                    foreach (var handle in weapons.ToList())
+                    foreach (var handle in weapons)
                     {
                         var wep = handle.Value;
                         if (wep != null && wep.IsValid &&
                             (wep.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
                              wep.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)))
                         {
-                            pawn.RemovePlayerItem(wep);
-                            wep.Remove();
+                            oldKnife = wep;
+                            break;
                         }
                     }
                 }
 
-                p.GiveNamedItem(_cfg.MoleKnife);
-            }
+                if (oldKnife != null && !oldKnife.DesignerName.Equals(_cfg.MoleKnife, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (pawn.WeaponServices != null)
+                    {
+                        pawn.WeaponServices.ActiveWeapon.Raw = oldKnife.EntityHandle.Raw;
+                        Dirty(pawn, "CBasePlayerPawn", "m_pWeaponServices");
+                    }
 
-            if (!string.IsNullOrWhiteSpace(_cfg.MoleGloves))
-            {
-                p.GiveNamedItem(_cfg.MoleGloves);
+                    Server.ExecuteCommand("mp_drop_knife_enable 1");
+                    p.DropActiveWeapon();
+                    Server.ExecuteCommand("mp_drop_knife_enable 0");
+
+                    if (oldKnife.IsValid)
+                        oldKnife.AcceptInput("Kill");
+                }
+
+                p.GiveNamedItem(_cfg.MoleKnife);
+
+                // Ensure the player never ends up without a knife if the custom knife classname fails to spawn
+                _host.AddTimer(0.1f, () =>
+                {
+                    if (p == null || !p.IsValid || !Alive(p)) return;
+                    var currentPawn = P(p);
+                    var currentWeapons = currentPawn?.WeaponServices?.MyWeapons;
+                    if (currentWeapons == null) return;
+
+                    bool hasKnife = currentWeapons.Any(h =>
+                        h.Value != null && h.Value.IsValid &&
+                        (h.Value.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
+                         h.Value.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)));
+
+                    if (!hasKnife)
+                        p.GiveNamedItem("weapon_knife_t");
+                });
             }
         }
         catch { }
