@@ -310,7 +310,7 @@ public sealed class SleeperEngine
         if (pawn == null || pawn.Health <= 0 || _decoy.TeamNum != 2) return;
         if (bomb == null) return;
 
-        var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Distance();
+        var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Length();
         bool engaged = dist <= _cfg.Radius && (_decoy.Buttons & PlayerButtons.Use) != 0;
 
         if (!engaged)
