@@ -373,25 +373,33 @@ public sealed class SleeperEngine
         });
     }
 
-    // The bomb's Think only defuses when m_flDefuseCountDown is non-zero AND already elapsed. Writing a
-    // past countdown with a defuser set makes the engine call Defuse() on its next think, exactly as a
-    // real CT defuse would. m_bBombTicking is deliberately left alone here: clearing it stops the
-    // bomb thinking, which is what previously prevented the defuse from ever happening.
+    // The bomb only defuses itself when it thinks it is mid-defuse (m_bBeingDefused) with a defuser set
+    // and m_flDefuseCountDown already elapsed. Writing that state makes the engine call Defuse() on its
+    // next think, exactly like a real CT defuse. m_bBombTicking is left alone: clearing it stops the
+    // bomb thinking, which is what previously stopped the defuse from ever happening.
     private void TriggerNativeDefuse()
     {
         var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
         if (bomb == null) { Log("TriggerNativeDefuse: no planted_c4 found"); return; }
 
         var pawn = P(_mole);
-        if (pawn != null) { try { bomb.Defuser = pawn; } catch { } }
-        try { bomb.DefuseLength = Math.Max(1f, _cfg.DefuseTime); } catch { }
+        float len = Math.Max(1f, _cfg.DefuseTime);
+
+        if (pawn != null) { try { bomb.BombDefuser = pawn; } catch { } }
+        try { bomb.DefuseLength = len; } catch { }
+        try { bomb.ProgressBarTime = (int)MathF.Round(len); } catch { }
+        try { bomb.LastDefuseTime = Server.CurrentTime; } catch { }
+        try { bomb.BeingDefused = true; } catch { }
         try { bomb.DefuseCountDown = Server.CurrentTime; } catch { }
 
-        Dirty(bomb, "CPlantedC4", "m_hDefuser");
+        Dirty(bomb, "CPlantedC4", "m_hBombDefuser");
         Dirty(bomb, "CPlantedC4", "m_flDefuseLength");
+        Dirty(bomb, "CPlantedC4", "m_iProgressBarTime");
+        Dirty(bomb, "CPlantedC4", "m_fLastDefuseTime");
+        Dirty(bomb, "CPlantedC4", "m_bBeingDefused");
         Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
 
-        Log($"native defuse requested: now={Server.CurrentTime:0.00} countdown={bomb.DefuseCountDown:0.00} ticking={bomb.BombTicking}");
+        Log($"native defuse requested: now={Server.CurrentTime:0.00} countdown={bomb.DefuseCountDown:0.00} ticking={bomb.BombTicking} beingDefused={bomb.BeingDefused}");
     }
 
     // Manual fallback only: writes the defused state outright and clears the planted flag.
@@ -403,9 +411,11 @@ public sealed class SleeperEngine
         {
             try { bomb.BombDefused = true; } catch { }
             try { bomb.BombTicking = false; } catch { }
+            try { bomb.BeingDefused = false; } catch { }
             try { bomb.DefuseCountDown = Server.CurrentTime; } catch { }
             Dirty(bomb, "CPlantedC4", "m_bBombDefused");
             Dirty(bomb, "CPlantedC4", "m_bBombTicking");
+            Dirty(bomb, "CPlantedC4", "m_bBeingDefused");
             Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
         }
 
@@ -421,7 +431,7 @@ public sealed class SleeperEngine
     // CT point is written straight onto the team entity (CCSTeam -> CTeam.Score, m_iScore).
     private static void AwardCtRoundWin()
     {
-        CCSTeam? ct = null;
+        CCSTeam ct = null;
         try
         {
             ct = Utilities.GetAllEntities()
