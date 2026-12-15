@@ -34,11 +34,12 @@ public sealed class SleeperEngine
     private bool _decoyBarActive;
     private float _lastTick;
     private bool _roundLive;
+    private bool _sleeperDefused;
 
     private bool _moleWonRound;
     private CCSPlayerController _maskedMole;
     private string _maskedMoleOriginalName;
-    private ushort _maskedMoleOriginalMusicId;
+    private readonly Dictionary<int, float> _duckCmdAt = new();
 
     private readonly List<string> _intelSuspects = new();
     private bool _rolesAssigned;
@@ -143,6 +144,7 @@ public sealed class SleeperEngine
 
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
+        _sleeperDefused = false;
         _moleWonRound = false;
         _winPanelHtml = null;
         _intelSuspects.Clear();
@@ -259,6 +261,7 @@ public sealed class SleeperEngine
         if (_moleWonRound)
         {
             DrawMoleWinPanel();
+            HoldBombDefused();
             return;
         }
 
@@ -339,41 +342,7 @@ public sealed class SleeperEngine
         _roundLive = false;
         _defusing = false;
         _progress = 0;
-        _moleWonRound = true;   // suppresses stock panel & renders custom green SLEEPER WINS panel
-        var molePawn = P(_mole);
-        ReleaseDefuser(_mole, molePawn);
-
-        // Mark the planted C4 as defused, clear its countdown/explosion timer, and attach the defuser handle
-        var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
-        if (bomb != null && bomb.IsValid)
-        {
-            bomb.BombDefused = true;
-            bomb.BombTicking = false;
-            bomb.BeingDefused = false;
-            bomb.DefuseCountDown = 0f;
-            bomb.C4Blow = Server.CurrentTime + 9999f;
-
-            if (molePawn != null && molePawn.IsValid)
-            {
-                bomb.BombDefuser.Raw = molePawn.EntityHandle.Raw;
-                Dirty(bomb, "CPlantedC4", "m_hBombDefuser");
-            }
-
-            Dirty(bomb, "CPlantedC4", "m_bBombDefused");
-            Dirty(bomb, "CPlantedC4", "m_bBombTicking");
-            Dirty(bomb, "CPlantedC4", "m_bBeingDefused");
-            Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
-            Dirty(bomb, "CPlantedC4", "m_flC4Blow");
-        }
-
-        try
-        {
-            var defusedEvent = new EventBombDefused(true);
-            if (_mole != null && _mole.IsValid) defusedEvent.Userid = _mole;
-            if (bomb != null && bomb.IsValid) defusedEvent.Site = bomb.BombSite;
-            defusedEvent.FireEvent(false);
-        }
-        catch { }
+        ReleaseDefuser(_mole, P(_mole));
 
         EmitWorld("c4.disarmfinish");
         Pay(_mole, _cfg.MoleReward);
@@ -383,28 +352,89 @@ public sealed class SleeperEngine
             Pay(ct, _cfg.CtHelperReward);
 
         _nextMole = _mole;
+        _moleWonRound = true;   // suppresses stock panel & renders custom green SLEEPER WINS panel
 
-        var gameRules = Utilities.GetGameRules();
-        if (gameRules != null)
-        {
-            try
-            {
-                gameRules.BombDefused = true;
-                gameRules.BombPlanted = false;
-            }
-            catch { }
+        _sleeperDefused = true;
 
-            var proxy = Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault();
-            if (proxy != null && proxy.IsValid)
-            {
-                Dirty(proxy, "CCSGameRulesProxy", "m_bBombDefused");
-                Dirty(proxy, "CCSGameRulesProxy", "m_bBombPlanted");
-            }
+        // The engine is not asked to run the defuse. The defuser handle is read-only through CSSharp and
+        // the bomb's think keeps resetting m_bBeingDefused because the defuser is a T, so the state is
+        // written directly instead, the CT point is awarded by hand, and the round is terminated.
+        DefuseBomb();
+        AwardCtRoundWin();
 
-            // Award the round win to Counter-Terrorists
-            gameRules.TerminateRound(5f, RoundEndReason.CTsWin);
-        }
+        Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.CTWin);
     }
+
+    // Puts the planted C4 into a defused state: stops the timer/beep and shows it defused on the HUD.
+    private void DefuseBomb()
+    {
+        var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
+        if (bomb == null) { Log("DefuseBomb: no planted_c4 found"); return; }
+
+        try { bomb.BombDefused = true; } catch { }
+        try { bomb.BombTicking = false; } catch { }
+        try { bomb.BeingDefused = false; } catch { }
+        try { bomb.DefuseLength = Math.Max(1f, _cfg.DefuseTime); } catch { }
+        try { bomb.DefuseCountDown = Server.CurrentTime; } catch { }
+
+        Dirty(bomb, "CPlantedC4", "m_bBombDefused");
+        Dirty(bomb, "CPlantedC4", "m_bBombTicking");
+        Dirty(bomb, "CPlantedC4", "m_bBeingDefused");
+        Dirty(bomb, "CPlantedC4", "m_flDefuseLength");
+        Dirty(bomb, "CPlantedC4", "m_flDefuseCountDown");
+
+        // The planted flag must go too: a round ending with it still set is what rolls into a restart.
+        try
+        {
+            var rules = Utilities.GetGameRules();
+            if (rules != null) rules.BombPlanted = false;
+        }
+        catch { }
+
+        Log($"bomb defused: now={Server.CurrentTime:0.00} defused={bomb.BombDefused} ticking={bomb.BombTicking}");
+    }
+
+    // Re-asserted every frame while the win panel is up so nothing un-defuses the bomb during the delay.
+    private void HoldBombDefused()
+    {
+        if (!_sleeperDefused) return;
+
+        var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
+        if (bomb == null) return;
+
+        try { bomb.BombDefused = true; } catch { }
+        try { bomb.BombTicking = false; } catch { }
+        try { bomb.DefuseCountDown = Server.CurrentTime; } catch { }
+    }
+
+    // TerminateRound forces intermission but grants no score, so the CT point is written to the team
+    // manager entity directly. Team managers are found by designer name: GetAllEntities() hands back
+    // base CEntityInstance wrappers, so OfType<CCSTeam>() matches nothing.
+    private static void AwardCtRoundWin()
+    {
+        CCSTeam ct = null;
+        try
+        {
+            ct = Utilities.FindAllEntitiesByDesignerName<CCSTeam>("cs_team_manager")
+                .FirstOrDefault(t => t != null && t.IsValid && t.TeamNum == 3);
+        }
+        catch (Exception ex) { Log($"AwardCtRoundWin lookup FAILED: {ex.GetType().Name}: {ex.Message}"); }
+
+        if (ct == null) { Log("AwardCtRoundWin: CT team manager not found, score not awarded"); return; }
+
+        try
+        {
+            int before = ct.Score;
+            ct.Score = before + 1;
+            Dirty(ct, "CTeam", "m_iScore");
+            Log($"CT score awarded: {before} -> {ct.Score}");
+        }
+        catch (Exception ex) { Log($"AwardCtRoundWin FAILED: {ex.GetType().Name}: {ex.Message}"); }
+    }
+
+    // Default music kit forced onto the round_mvp event (1 = Valve, Counter-Strike 2). Overwriting the
+    // field replaces the winner's equipped kit, so their track is not played underneath.
+    private const long DefaultMusicKit = 1;
 
     private static void SetPlayerName(CCSPlayerController p, string name)
     {
@@ -428,20 +458,6 @@ public sealed class SleeperEngine
             Utilities.SetStateChanged(_maskedMole, "CBasePlayerController", "m_steamID");
         }
         _maskedMoleOriginalSteamId = 0;
-
-        if (_maskedMole != null && _maskedMole.IsValid && _maskedMoleOriginalMusicId != 0)
-        {
-            try
-            {
-                if (_maskedMole.InventoryServices != null)
-                {
-                    _maskedMole.InventoryServices.MusicID = _maskedMoleOriginalMusicId;
-                    Utilities.SetStateChanged(_maskedMole, "CCSPlayerController", "m_pInventoryServices");
-                }
-            }
-            catch { }
-        }
-        _maskedMoleOriginalMusicId = 0;
 
         _maskedMole = null;
         _maskedMoleOriginalName = null;
@@ -497,12 +513,23 @@ public sealed class SleeperEngine
                     Dirty(pawn, "CBasePlayerPawn", "m_pMovementServices");
                 }
             }
+
+            var now = Server.CurrentTime;
+            bool holding = (who.Buttons & PlayerButtons.Duck) != 0;
+            if (!holding && (!_duckCmdAt.TryGetValue(who.Slot, out var last) || now - last > 0.1f))
+            {
+                who.ExecuteClientCommand("+duck");
+                _duckCmdAt[who.Slot] = now;
+            }
         }
         catch { }
     }
 
     private void ReleaseDefuser(CCSPlayerController who, CCSPlayerPawn pawn)
     {
+        try { if (who != null && who.IsValid) who.ExecuteClientCommand("-duck"); } catch { }
+        if (who != null) _duckCmdAt.Remove(who.Slot);
+
         if (pawn == null) return;
         try
         {
@@ -561,6 +588,10 @@ public sealed class SleeperEngine
         Log($"round_mvp hook fired; stock MVP = {e.Userid?.PlayerName}; mole = {_mole?.PlayerName}");
         if (_mole == null || !_mole.IsValid) return HookResult.Continue;
 
+        // Replace the kit on the game's own event (Pre hook) so the winner's own music does not play.
+        e.Musickitid = DefaultMusicKit;
+        e.Nomusic = 0;   // numeric field: 0 = play the kit above
+
         // The sleeper is always the MVP when they win.
         var original = e.Userid;
         if (original != null && original.IsValid && original.Slot != _mole.Slot)
@@ -571,27 +602,14 @@ public sealed class SleeperEngine
             Utilities.SetStateChanged(_mole, "CCSPlayerController", "m_iMVPs");
         }
         e.Userid = _mole;
-        e.Reason = 3;       // "defused the bomb"
-        e.Musickitid = 0;   // silence the winner's equipped music kit so only default round music plays
-        e.Nomusic = 0;
+        e.Reason = 3;   // "defused the bomb"
 
-        // Mask identity & equipped music kit: name now, avatar via SteamID, music kit via InventoryServices.
+        // Mask identity: name now, avatar via SteamID.
         if (_maskedMole == null)
         {
             _maskedMole = _mole;
             _maskedMoleOriginalName = _mole.PlayerName;
             SetPlayerName(_mole, "Unidentified Sleeper");
-
-            try
-            {
-                if (_mole.InventoryServices != null && _mole.InventoryServices.MusicID != 0)
-                {
-                    _maskedMoleOriginalMusicId = _mole.InventoryServices.MusicID;
-                    _mole.InventoryServices.MusicID = 0;
-                    Utilities.SetStateChanged(_mole, "CCSPlayerController", "m_pInventoryServices");
-                }
-            }
-            catch { }
 
             if (MaskMvpAvatar)
             {
@@ -630,19 +648,23 @@ public sealed class SleeperEngine
 
     private HookResult OnBombDefused(EventBombDefused e, GameEventInfo info)
     {
-        if (_moleWonRound) return HookResult.Continue;
+        _roundLive = false;
+
+        // The sleeper's own win already paid out and defused the bomb; don't charge the penalty.
+        if (_sleeperDefused) return HookResult.Continue;
 
         if (Alive(_mole))
         {
             Pay(_mole, -_cfg.MoleFailPenalty);
             Server.PrintToChatAll($" {Green}[Game]{Default} A CT beat the sleeper, {Yellow}{_mole.PlayerName}{Default}, to it.");
         }
-        _roundLive = false;
         return HookResult.Continue;
     }
 
     private HookResult OnBombExploded(EventBombExploded e, GameEventInfo info)
     {
+        if (_sleeperDefused) return HookResult.Continue;
+
         if (Alive(_mole))
         {
             Pay(_mole, -_cfg.MoleFailPenalty);
@@ -744,7 +766,6 @@ public sealed class SleeperEngine
 
     private HookResult OnRoundEnd(EventRoundEnd e, GameEventInfo info)
     {
-        Log($"round_end hook fired: winner={e.Winner}, reason={e.Reason}");
         _roundLive = false;
         _defusing = false;
 
@@ -761,7 +782,7 @@ public sealed class SleeperEngine
         if (_mole != null && slot == _mole.Slot) _mole = null;
         if (_nextMole != null && slot == _nextMole.Slot) _nextMole = null;
         if (_decoy != null && slot == _decoy.Slot) _decoy = null;
-        if (_maskedMole != null && slot == _maskedMole.Slot) { _maskedMole = null; _maskedMoleOriginalName = null; _maskedMoleOriginalMusicId = 0; }
+        if (_maskedMole != null && slot == _maskedMole.Slot) { _maskedMole = null; _maskedMoleOriginalName = null; }
 
         _suspectVotes.Remove(slot);
         foreach (var key in _suspectVotes.Where(kv => kv.Value == slot).Select(kv => kv.Key).ToList())
@@ -1119,7 +1140,7 @@ public sealed class SleeperEngine
     // ---- econ attribute helper ----
     // CS2 has no managed way to add item attributes, so this calls the engine's
     // CAttributeList::SetOrAddAttributeValueByName directly. If a CS2 update breaks the signature the
-    // call simply fails once and the paint is skipped (gloves still change model).
+    // call simply fails once and the paint is skipped (the glove model still changes).
     private const string AttrSigWindows = "48 89 4C 24 ? 53 41 55 41 56";
     private const string AttrSigLinux = "55 48 89 E5 41 57 41 56 41 55 49 89 FD 41 54 53 48 89 F3 48 83 EC ? F3 0F 11 85";
     private static MemoryFunctionVoid<nint, string, float> _setAttr;
@@ -1191,20 +1212,18 @@ public sealed class SleeperEngine
         if (_guidelinesBlocked)
             GearLog(p, "gloves need blocked item fields. Set \"FollowCS2ServerGuidelines\": false in addons/counterstrikesharp/configs/core.json and restart.");
         GearLog(p, $"gloves set: def {gloveDefIndex}, paint {glovePaintKit}, paintAttrOk={!_setAttrBroken}");
-
-        Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
         unchecked { pawn.EconGlovesChanged++; }
+        Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
         Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
 
         // Hide the agent's built-in hands (choice 1), otherwise the econ gloves never show.
         // Going through 0 first forces the change to be sent to clients.
         pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},0");
-        _host.AddTimer(0.15f, () =>
+        _host.AddTimer(0.2f, () =>
         {
             if (p == null || !p.IsValid || !Alive(p)) return;
             var pw = P(p);
             if (pw == null || !pw.IsValid) return;
-            Dirty(pw, "CCSPlayerPawn", "m_EconGloves");
             pw.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},1");
         });
     }
@@ -1241,11 +1260,6 @@ public sealed class SleeperEngine
             bomb?.EmitSound(sound);
         }
         catch { }
-    }
-
-    private static void Emit(CCSPlayerController p, string sound)
-    {
-        try { p.EmitSound(sound); } catch { }
     }
 
     private void Pay(CCSPlayerController p, int amount)
