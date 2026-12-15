@@ -35,7 +35,8 @@ public sealed class SleeperEngine
     private float _lastTick;
     private bool _roundLive;
     private bool _sleeperDefused;
-    private bool _engineEndedRound;
+    private bool _roundEnded;
+    private int _ctScoreAtWin = -1;
 
     private bool _moleWonRound;
     private CCSPlayerController _maskedMole;
@@ -146,7 +147,8 @@ public sealed class SleeperEngine
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _sleeperDefused = false;
-        _engineEndedRound = false;
+        _roundEnded = false;
+        _ctScoreAtWin = -1;
         _moleWonRound = false;
         _winPanelHtml = null;
         _intelSuspects.Clear();
@@ -357,24 +359,19 @@ public sealed class SleeperEngine
         _moleWonRound = true;   // suppresses stock panel & renders custom green SLEEPER WINS panel
 
         _sleeperDefused = true;
-        _engineEndedRound = false;
+        _roundEnded = false;
+        _ctScoreAtWin = CtScore();
 
         WinForCTs();
 
-        // Fallback: if the engine's win check did not fire, award and terminate by hand.
-        _host.AddTimer(0.4f, () =>
-        {
-            if (_engineEndedRound || !_sleeperDefused || !_moleWonRound) return;
-            Log("engine did not take the defuse; forcing round end manually");
-            AwardCtRoundWin();
-            ForceRoundEndForCTs();
-        });
+        // Give the engine a couple of frames to award the point from m_bBombDefused, then close the
+        // round. Two attempts because a deferred round end is the failure mode being guarded against.
+        _host.AddTimer(0.25f, FinishRoundEnd);
+        _host.AddTimer(1.25f, FinishRoundEnd);
     }
 
-    // The engine's win check reads m_bBombPlanted && m_bBombDefused on the GAME RULES, not the entity.
-    // Both stay true here, so the engine awards the defuse win itself: score, winner, panel and music.
-    // m_iRoundEndWinnerTeam is the field the client uses to attribute the win; TerminateRound alone
-    // never sets it, which is why a forced end previously produced no winner and no score.
+    // The engine's win check reads m_bBombPlanted && m_bBombDefused on the GAME RULES (not the entity).
+    // Setting the rules flag is what makes the engine award the CT point by itself.
     private void WinForCTs()
     {
         var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
@@ -391,7 +388,7 @@ public sealed class SleeperEngine
         var rules = Utilities.GetGameRules();
         if (rules == null) { Log("WinForCTs: no game rules"); return; }
 
-        try { rules.BombDefused = true; } catch { }        // triggers the engine win check
+        try { rules.BombDefused = true; } catch { }        // engine awards the point from this
         try { rules.RoundEndWinnerTeam = 3; } catch { }    // 3 = CT
         try { rules.RoundEndReason = (int)RoundEndReason.BombDefused; } catch { }
         try { rules.RoundWinStatus = 2; } catch { }        // 2 = CT win
@@ -399,10 +396,41 @@ public sealed class SleeperEngine
         try { rules.RoundEndMessage = "#SFUI_Notice_Bomb_Defused"; } catch { }
         try { rules.RoundEndNoMusic = false; } catch { }
 
-        Log($"WinForCTs: planted={rules.BombPlanted} defused={rules.BombDefused} winner={rules.RoundEndWinnerTeam}");
+        Log($"WinForCTs: planted={rules.BombPlanted} defused={rules.BombDefused} winner={rules.RoundEndWinnerTeam} ctScore={_ctScoreAtWin}");
     }
 
-    // Re-asserted each frame while the panel is up so nothing clears the defused state during the delay.
+    // Closes the round. While m_bBombPlanted stays true the engine's check re-terminates every frame,
+    // pushing the 5s end out forever and letting the round timer run down instead of ending. Clearing
+    // the planted flag stops that loop so a single TerminateRound can land.
+    private void FinishRoundEnd()
+    {
+        if (!_sleeperDefused || !_moleWonRound) return;
+        if (_roundEnded) return;
+
+        var rules = Utilities.GetGameRules();
+        if (rules == null) return;
+
+        int now = CtScore();
+        if (now >= 0 && now == _ctScoreAtWin)
+        {
+            Log("engine did not award the point; awarding it manually");
+            AwardCtRoundWin();
+        }
+        else if (now > _ctScoreAtWin)
+        {
+            Log($"point already awarded by the engine ({_ctScoreAtWin} -> {now})");
+        }
+
+        try { rules.RoundEndWinnerTeam = 3; } catch { }
+        try { rules.RoundWinStatus = 2; } catch { }
+        try { rules.RoundEndReason = (int)RoundEndReason.BombDefused; } catch { }
+        try { rules.BombPlanted = false; } catch { }   // stops the per-frame re-terminate loop
+
+        rules.TerminateRound(5f, RoundEndReason.BombDefused);
+        Log($"round terminated for CTs (ctScore={CtScore()})");
+    }
+
+    // Entity-level re-assert only; the rules flags are left alone here so the planted flag stays cleared.
     private void HoldDefusedState()
     {
         if (!_sleeperDefused) return;
@@ -414,40 +442,35 @@ public sealed class SleeperEngine
             try { bomb.BombTicking = false; } catch { }
         }
 
+        if (_roundEnded) return;
+
         var rules = Utilities.GetGameRules();
-        if (rules != null)
+        if (rules != null && rules.RoundEndWinnerTeam != 3)
         {
-            try { rules.BombDefused = true; } catch { }
-            if (rules.RoundEndWinnerTeam != 3) { try { rules.RoundEndWinnerTeam = 3; } catch { } }
+            try { rules.RoundEndWinnerTeam = 3; } catch { }
         }
     }
 
-    // Manual fallback only.
-    private void ForceRoundEndForCTs()
+    private static CCSTeam FindCtTeam()
     {
-        var rules = Utilities.GetGameRules();
-        if (rules == null) return;
-
-        try { rules.BombDefused = true; } catch { }
-        try { rules.RoundEndWinnerTeam = 3; } catch { }
-        try { rules.RoundEndReason = (int)RoundEndReason.BombDefused; } catch { }
-        try { rules.RoundWinStatus = 2; } catch { }
-        try { rules.BombPlanted = false; } catch { }
-
-        rules.TerminateRound(5f, RoundEndReason.BombDefused);
-    }
-
-    // TerminateRound grants no score, so the point is written to the team manager directly.
-    private static void AwardCtRoundWin()
-    {
-        CCSTeam ct = null;
         try
         {
-            ct = Utilities.FindAllEntitiesByDesignerName<CCSTeam>("cs_team_manager")
+            return Utilities.FindAllEntitiesByDesignerName<CCSTeam>("cs_team_manager")
                 .FirstOrDefault(t => t != null && t.IsValid && t.TeamNum == 3);
         }
-        catch (Exception ex) { Log($"AwardCtRoundWin lookup FAILED: {ex.GetType().Name}: {ex.Message}"); }
+        catch { return null; }
+    }
 
+    private static int CtScore()
+    {
+        try { return FindCtTeam()?.Score ?? -1; }
+        catch { return -1; }
+    }
+
+    // TerminateRound grants no score, so a missing point is written to the team manager directly.
+    private static void AwardCtRoundWin()
+    {
+        var ct = FindCtTeam();
         if (ct == null) { Log("AwardCtRoundWin: CT team manager not found"); return; }
 
         try
@@ -679,10 +702,10 @@ public sealed class SleeperEngine
         _roundLive = false;
 
         // The sleeper's own win already paid out and defused the bomb; don't charge the penalty.
+        // This does NOT mean the round has ended, so it must not cancel FinishRoundEnd.
         if (_sleeperDefused)
         {
-            _engineEndedRound = true;
-            Log("bomb_defused fired from the engine; native win took");
+            Log("bomb_defused fired from the engine");
             return HookResult.Continue;
         }
 
@@ -801,7 +824,7 @@ public sealed class SleeperEngine
     {
         _roundLive = false;
         _defusing = false;
-        _engineEndedRound = true;
+        _roundEnded = true;
 
         if (_cfg.Persist && Alive(_mole)) _nextMole = _mole;
         else _nextMole = null;
