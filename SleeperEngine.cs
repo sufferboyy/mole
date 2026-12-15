@@ -36,8 +36,6 @@ public sealed class SleeperEngine
     private bool _roundLive;
 
     private bool _moleWonRound;
-    private bool _mvpIsMole;
-    private string _mvpName;
     private CCSPlayerController _maskedMole;
     private string _maskedMoleOriginalName;
     private readonly Dictionary<int, float> _duckCmdAt = new();
@@ -146,9 +144,6 @@ public sealed class SleeperEngine
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _moleWonRound = false;
-        _winPanelHtml = null;
-        _mvpIsMole = false;
-        _mvpName = null;
         _intelSuspects.Clear();
         _rolesAssigned = false;
         _droneCooldownUntil = 0f;
@@ -260,11 +255,7 @@ public sealed class SleeperEngine
         _lastTick = now;
         if (delta <= 0f || delta > 0.5f) delta = 0.05f;
 
-        if (_moleWonRound)
-        {
-            DrawMoleWinPanel();
-            return;
-        }
+        if (_moleWonRound) return;   // round is over; stock win panel handles the display
 
         if (!_roundLive) return;
         var bomb = Utilities.FindAllEntitiesByDesignerName<CBaseEntity>("planted_c4").FirstOrDefault();
@@ -374,6 +365,13 @@ public sealed class SleeperEngine
         if (_maskedMole != null && _maskedMole.IsValid && !string.IsNullOrEmpty(_maskedMoleOriginalName))
             SetPlayerName(_maskedMole, _maskedMoleOriginalName);
 
+        if (_maskedMole != null && _maskedMole.IsValid && _maskedMoleOriginalSteamId != 0)
+        {
+            _maskedMole.SteamID = _maskedMoleOriginalSteamId;
+            Utilities.SetStateChanged(_maskedMole, "CBasePlayerController", "m_steamID");
+        }
+        _maskedMoleOriginalSteamId = 0;
+
         _maskedMole = null;
         _maskedMoleOriginalName = null;
     }
@@ -477,72 +475,58 @@ public sealed class SleeperEngine
 
     // ---------- sleeper victory panel (replaces stock ROUND LOST panel) ----------
 
+    // Avatar masking: the MVP card loads the avatar from the player's SteamID, so the ID is zeroed
+    // while the card shows and restored at the next round start. Set to false to disable.
+    private const bool MaskMvpAvatar = true;
+    private const string SleeperWinSubtitle = "The Sleeper defused the bomb.";
+    private ulong _maskedMoleOriginalSteamId;
+
+    // Keep the stock ROUND WON / ROUND LOST banner, but replace its subtitle line.
     private HookResult OnWinPanel(EventCsWinPanelRound e, GameEventInfo info)
     {
         if (!_moleWonRound) return HookResult.Continue;
-        info.DontBroadcast = true;
-        return HookResult.Handled;
+
+        e.FunfactToken = SleeperWinSubtitle;
+        e.FunfactPlayer = null;
+        e.FunfactData1 = 0;
+        e.FunfactData2 = 0;
+        e.FunfactData3 = 0;
+        return HookResult.Continue;
     }
 
     private HookResult OnRoundMvp(EventRoundMvp e, GameEventInfo info)
     {
         if (!_moleWonRound) return HookResult.Continue;
+        if (_mole == null || !_mole.IsValid) return HookResult.Continue;
 
-        _winPanelHtml = null;   // rebuild the panel so it includes the MVP line
-        var mvp = e.Userid;
-        if (mvp != null && mvp.IsValid && _mole != null && mvp.Slot == _mole.Slot)
+        // The sleeper is always the MVP when they win.
+        var original = e.Userid;
+        if (original != null && original.IsValid && original.Slot != _mole.Slot)
         {
-            _mvpIsMole = true;
-            _mvpName = "Unidentified Sleeper";
+            try { if (original.MVPs > 0) original.MVPs--; } catch { }
+            try { _mole.MVPs++; } catch { }
+            Utilities.SetStateChanged(original, "CCSPlayerController", "m_iMVPs");
+            Utilities.SetStateChanged(_mole, "CCSPlayerController", "m_iMVPs");
+        }
+        e.Userid = _mole;
+        e.Reason = 3;   // "defused the bomb"
+
+        // Mask identity: name now, avatar via SteamID.
+        if (_maskedMole == null)
+        {
             _maskedMole = _mole;
             _maskedMoleOriginalName = _mole.PlayerName;
             SetPlayerName(_mole, "Unidentified Sleeper");
-        }
-        else
-        {
-            _mvpIsMole = false;
-            _mvpName = (mvp != null && mvp.IsValid) ? mvp.PlayerName : null;
+
+            if (MaskMvpAvatar)
+            {
+                _maskedMoleOriginalSteamId = _mole.SteamID;
+                _mole.SteamID = 0;
+                Utilities.SetStateChanged(_mole, "CBasePlayerController", "m_steamID");
+            }
         }
 
         return HookResult.Continue;
-    }
-
-    private string _winPanelHtml;
-
-    private void DrawMoleWinPanel()
-    {
-        if (_winPanelHtml == null)
-        {
-            // CS2 sizes the center-HTML box to its content and wraps anything wider than the box. Every
-            // space is a non-breaking space (&nbsp;) so the title can never wrap onto a second line, and
-            // the font is one step smaller (fontSize-m) so the whole title fits in the box width.
-            // The sub-lines are padded with &nbsp; so the box stays wide enough for all of them.
-            const string pad = "&nbsp;&nbsp;&nbsp;&nbsp;";
-            var sb = new StringBuilder();
-            // Big title on two deliberate short lines: each line is narrow enough to fit the box at the
-            // largest font, so it stays easy to read without ever wrapping unexpectedly.
-            sb.Append($"<font color='#5ce075' class='fontSize-xl'><b>{pad}SLEEPER{pad}</b></font><br>");
-            sb.Append($"<font color='#5ce075' class='fontSize-xl'><b>{pad}&raquo;&nbsp;WINS&nbsp;&laquo;{pad}</b></font><br>");
-            sb.Append($"<font color='#e6f5ea' class='fontSize-s'>{pad}The&nbsp;sleeper&nbsp;defused&nbsp;the&nbsp;bomb.{pad}</font>");
-
-            if (_mvpIsMole)
-            {
-                sb.Append($"<br><font color='#9be8ad' class='fontSize-s'>MVP:&nbsp;<b>Unidentified&nbsp;Sleeper</b></font>");
-            }
-            else if (!string.IsNullOrEmpty(_mvpName))
-            {
-                var safeName = WebUtility.HtmlEncode(_mvpName).Replace(" ", "&nbsp;");
-                sb.Append($"<br><font color='#9be8ad' class='fontSize-s'>MVP:&nbsp;<b>{safeName}</b></font>");
-            }
-
-            _winPanelHtml = sb.ToString();
-        }
-
-        foreach (var p in Utilities.GetPlayers())
-        {
-            if (p != null && p.IsValid && !p.IsBot)
-                p.PrintToCenterHtml(_winPanelHtml);
-        }
     }
 
     // ---------- events ----------
