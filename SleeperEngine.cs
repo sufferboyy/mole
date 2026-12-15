@@ -507,28 +507,28 @@ public sealed class SleeperEngine
     {
         var sb = new StringBuilder();
         sb.Append(
-            "<span style='background-color:#1e4a2b;padding:14px 64px;'>" +
-                "<font color='#5ce075' class='fontSize-xxl'><b>&raquo; &nbsp; SLEEPER WINS &nbsp; &laquo;</b></font><br>" +
+            "<div style='background-color:#1e4a2b;width:640px;padding:14px 24px;'>" +
+                "<font color='#5ce075' class='fontSize-xxl'><b>&raquo;&nbsp;&nbsp;SLEEPER&nbsp;WINS&nbsp;&nbsp;&laquo;</b></font><br>" +
                 "<font color='#e6f5ea' class='fontSize-s'>The sleeper defused the bomb.</font>" +
-            "</span>");
+            "</div>");
 
         if (_mvpIsMole)
         {
             sb.Append(
-                "<br><span style='background-color:#266338;padding:6px 28px;'>" +
+                "<div style='background-color:#266338;width:640px;padding:6px 24px;'>" +
                     "<span style='background-color:#161d18;color:#ffffff;padding:3px 9px;margin-right:8px;'><b>?</b></span>" +
                     "<span style='background-color:#14381f;color:#9be8ad;padding:1px 4px;margin-right:5px;'><font class='fontSize-xs'>MVP</font></span>" +
                     "<font color='#ffffff' class='fontSize-s'><b>Unidentified Sleeper</b></font>" +
-                "</span>");
+                "</div>");
         }
         else if (!string.IsNullOrEmpty(_mvpName))
         {
             var safeName = WebUtility.HtmlEncode(_mvpName);
             sb.Append(
-                "<br><span style='background-color:#266338;padding:6px 28px;'>" +
+                "<div style='background-color:#266338;width:640px;padding:6px 24px;'>" +
                     "<span style='background-color:#14381f;color:#9be8ad;padding:1px 4px;margin-right:5px;'><font class='fontSize-xs'>MVP</font></span>" +
                     $"<font color='#ffffff' class='fontSize-s'><b>{safeName}</b></font>" +
-                "</span>");
+                "</div>");
         }
 
         var html = sb.ToString();
@@ -1008,7 +1008,6 @@ public sealed class SleeperEngine
         {
             if (!string.IsNullOrWhiteSpace(_cfg.MoleKnife))
             {
-                // Strip the existing knife so CS2 equips and renders the Sleeper knife
                 var weapons = pawn.WeaponServices?.MyWeapons;
                 if (weapons != null)
                 {
@@ -1019,6 +1018,7 @@ public sealed class SleeperEngine
                             (wep.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase) ||
                              wep.DesignerName.StartsWith("weapon_bayonet", StringComparison.OrdinalIgnoreCase)))
                         {
+                            pawn.RemovePlayerItem(wep);
                             wep.Remove();
                         }
                     }
@@ -1029,46 +1029,7 @@ public sealed class SleeperEngine
 
             if (!string.IsNullOrWhiteSpace(_cfg.MoleGloves))
             {
-                // Remove old wearables and initialize the new glove wearable so the viewmodel renders it
-                foreach (var handle in pawn.MyWearables.ToList())
-                {
-                    var oldWearable = handle.Value;
-                    if (oldWearable != null && oldWearable.IsValid)
-                        oldWearable.Remove();
-                }
-
                 p.GiveNamedItem(_cfg.MoleGloves);
-
-                _host.AddTimer(0.05f, () =>
-                {
-                    if (p == null || !p.IsValid || !Alive(p)) return;
-                    var currentPawn = P(p);
-                    if (currentPawn == null) return;
-
-                    foreach (var handle in currentPawn.MyWearables)
-                    {
-                        var wearable = handle.Value;
-                        if (wearable != null && wearable.IsValid)
-                        {
-                            wearable.AttributeManager.Item.Initialized = true;
-                            Dirty(wearable, "CEconEntity", "m_AttributeManager");
-                        }
-                    }
-
-                    Dirty(currentPawn, "CBasePlayerPawn", "m_hMyWearables");
-
-                    // Force viewmodel refresh by cycling the active weapon
-                    var active = currentPawn.WeaponServices?.ActiveWeapon.Value;
-                    if (active != null && active.IsValid)
-                    {
-                        p.ExecuteClientCommand("lastinv");
-                        _host.AddTimer(0.05f, () =>
-                        {
-                            if (p != null && p.IsValid && Alive(p))
-                                p.ExecuteClientCommand("lastinv");
-                        });
-                    }
-                });
             }
         }
         catch { }
