@@ -364,17 +364,13 @@ public sealed class SleeperEngine
 
         DefuseBombEntity();
 
-        // Set BombDefused on GameRules while leaving BombPlanted = true and RoundWinStatus = 0.
-        // CS2's CheckWinConditions() sees (m_bBombPlanted && m_bBombDefused), awards +1 CT score,
-        // and calls TerminateRound(5f, BombDefused) natively on the next tick.
         var rules = Utilities.GetGameRules();
         if (rules != null)
         {
             try { rules.BombDefused = true; } catch { }
-            Log($"CompleteDefuse: planted={rules.BombPlanted} defused={rules.BombDefused} winStatus={rules.RoundWinStatus} ctScore={_ctScoreAtWin}");
+            Log($"CompleteDefuse: planted={rules.BombPlanted} defused={rules.BombDefused} winStatus={rules.RoundWinStatus} rounds={rules.TotalRoundsPlayed} ctScore={_ctScoreAtWin}");
         }
 
-        // Fallback if CheckWinConditions() did not terminate the round (e.g. BombPlanted was already false).
         _host.AddTimer(0.15f, FinishRoundEnd);
         _host.AddTimer(0.75f, FinishRoundEnd);
     }
@@ -401,27 +397,39 @@ public sealed class SleeperEngine
         var rules = Utilities.GetGameRules();
         if (rules == null) return;
 
-        // If RoundWinStatus is already non-zero, the engine has already executed TerminateRound.
+        // If RoundWinStatus is already non-zero, TerminateRound has already executed.
         if (rules.RoundWinStatus != 0) return;
 
         int now = CtScore();
         if (now >= 0 && now == _ctScoreAtWin)
         {
-            Log("engine did not award the point; awarding it manually");
-            AwardCtRoundWin();
-        }
-        else if (now > _ctScoreAtWin)
-        {
-            Log($"point already awarded by the engine ({_ctScoreAtWin} -> {now})");
+            AwardCtRoundWin(rules);
         }
 
-        // Do NOT set RoundWinStatus or RoundEndWinnerTeam before TerminateRound:
-        // CS2's TerminateRound aborts immediately if m_iRoundWinStatus != 0.
+        // Advance CS2's internal round counters so the next round progresses instead of replaying Round 1.
+        try
+        {
+            int roundIdx = rules.TotalRoundsPlayed;
+            if (roundIdx >= 0 && roundIdx < rules.MatchStats_RoundResults.Length)
+                rules.MatchStats_RoundResults[roundIdx] = 2; // 2 = CT win by bomb defusal
+        }
+        catch { }
+
+        try { rules.TotalRoundsPlayed++; } catch { }
+        try { rules.RoundsPlayedThisPhase++; } catch { }
+        try
+        {
+            rules.NumConsecutiveCTLoses = Math.Max(0, rules.NumConsecutiveCTLoses - 1);
+            rules.NumConsecutiveTerroristLoses = Math.Min(4, rules.NumConsecutiveTerroristLoses + 1);
+        }
+        catch { }
+
+        // Leave RoundWinStatus == 0 before calling TerminateRound, or TerminateRound will abort early.
         try { rules.BombDefused = true; } catch { }
         try { rules.BombPlanted = false; } catch { }
 
         rules.TerminateRound(5f, RoundEndReason.BombDefused);
-        Log($"round terminated for CTs (ctScore={CtScore()})");
+        Log($"round terminated for CTs (totalRounds={rules.TotalRoundsPlayed}, ctScore={CtScore()})");
     }
 
     // Keeps the C4 entity marked defused and non-ticking during the 5s post-round delay.
@@ -454,7 +462,9 @@ public sealed class SleeperEngine
         catch { return -1; }
     }
 
-    private static void AwardCtRoundWin()
+    // Updates both the active half score and total score on CCSTeam so CS2's end-of-round score
+    // recalculation preserves the CT point on subsequent rounds.
+    private static void AwardCtRoundWin(CCSGameRules rules)
     {
         var ct = FindCtTeam();
         if (ct == null) { Log("AwardCtRoundWin: CT team manager not found"); return; }
@@ -462,9 +472,28 @@ public sealed class SleeperEngine
         try
         {
             int before = ct.Score;
-            ct.Score = before + 1;
+            int phase = rules?.GamePhase ?? 2;
+
+            if (phase == 3)
+            {
+                ct.ScoreSecondHalf++;
+                Dirty(ct, "CCSTeam", "m_scoreSecondHalf");
+            }
+            else if (phase == 4)
+            {
+                ct.ScoreOvertime++;
+                Dirty(ct, "CCSTeam", "m_scoreOvertime");
+            }
+            else
+            {
+                ct.ScoreFirstHalf++;
+                Dirty(ct, "CCSTeam", "m_scoreFirstHalf");
+            }
+
+            int phaseTotal = ct.ScoreFirstHalf + ct.ScoreSecondHalf + ct.ScoreOvertime;
+            ct.Score = Math.Max(before + 1, phaseTotal);
             Dirty(ct, "CTeam", "m_iScore");
-            Log($"CT score awarded: {before} -> {ct.Score}");
+            Log($"CT score awarded: {before} -> {ct.Score} (1st={ct.ScoreFirstHalf}, 2nd={ct.ScoreSecondHalf}, OT={ct.ScoreOvertime})");
         }
         catch (Exception ex) { Log($"AwardCtRoundWin FAILED: {ex.GetType().Name}: {ex.Message}"); }
     }
