@@ -366,16 +366,14 @@ public sealed class SleeperEngine
     }
 
     // Marks the planted C4 as defused, stops its timer and clears the game rules' planted flag.
+    // CCSGameRules is not a CBaseEntity, so SetStateChanged cannot be used on it; the server-side
+    // win-condition check reads the field directly.
     private static void StopBomb()
     {
         try
         {
             var rules = Utilities.GetGameRules();
-            if (rules != null)
-            {
-                rules.BombPlanted = false;
-                Utilities.SetStateChanged(rules, "CCSGameRules", "m_bBombPlanted");
-            }
+            if (rules != null) rules.BombPlanted = false;
         }
         catch { }
 
@@ -392,11 +390,20 @@ public sealed class SleeperEngine
     }
 
     // TerminateRound only forces intermission; score is untouched. The defuse is a CT round win, so the
-    // CT point is written directly to the team entity.
+    // CT point is written straight onto the team entity (CCSTeam -> CTeam.Score, m_iScore).
     private static void AwardCtRoundWin()
     {
-        var ct = Utilities.GetTeam(3);
-        if (ct == null) { Log("AwardCtRoundWin: CT team not found, score not awarded"); return; }
+        CCSTeam? ct = null;
+        try
+        {
+            ct = Utilities.GetAllEntities()
+                .OfType<CCSTeam>()
+                .FirstOrDefault(t => t != null && t.IsValid && t.TeamNum == 3);
+        }
+        catch { }
+
+        if (ct == null) { Log("AwardCtRoundWin: CT team entity not found, score not awarded"); return; }
+
         try
         {
             int before = ct.Score;
@@ -567,7 +574,7 @@ public sealed class SleeperEngine
         // Force the victory anthem. Sent on the game's own event (Pre hook), so the client's music
         // player takes this kit rather than the winner's equipped one.
         e.Musickitid = VictoryMusicKit;
-        e.Nomusic = false;
+        e.Nomusic = 0;   // numeric field: 0 = play the kit above
 
         // The sleeper is always the MVP when they win.
         var original = e.Userid;
