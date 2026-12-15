@@ -3,8 +3,10 @@ using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Admin;
 using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Entities.Constants;
+using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
 using CounterStrikeSharp.API.Modules.Utils;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using static CounterStrikeSharp.API.Modules.Utils.ChatColors;
 
@@ -144,6 +146,7 @@ public sealed class SleeperEngine
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _moleWonRound = false;
+        _winPanelHtml = null;
         _mvpIsMole = false;
         _mvpName = null;
         _intelSuspects.Clear();
@@ -485,6 +488,7 @@ public sealed class SleeperEngine
     {
         if (!_moleWonRound) return HookResult.Continue;
 
+        _winPanelHtml = null;   // rebuild the panel so it includes the MVP line
         var mvp = e.Userid;
         if (mvp != null && mvp.IsValid && _mole != null && mvp.Slot == _mole.Slot)
         {
@@ -503,31 +507,41 @@ public sealed class SleeperEngine
         return HookResult.Continue;
     }
 
+    private string _winPanelHtml;
+
     private void DrawMoleWinPanel()
     {
-        var sb = new StringBuilder();
-        sb.Append(
-            "<font color='#5ce075' class='fontSize-l'><b>&nbsp;&raquo; SLEEPER WINS &laquo;&nbsp;</b></font><br>" +
-            "<font color='#e6f5ea'>The sleeper defused the bomb.</font>");
-
-        if (_mvpIsMole)
+        if (_winPanelHtml == null)
         {
-            sb.Append("<br><font color='#9be8ad'>MVP: <b>Unidentified Sleeper</b></font>");
-        }
-        else if (!string.IsNullOrEmpty(_mvpName))
-        {
-            var safeName = WebUtility.HtmlEncode(_mvpName);
-            sb.Append($"<br><font color='#9be8ad'>MVP: <b>{safeName}</b></font>");
+            // CS2 sizes the center-HTML box to its content and wraps anything wider than the box. Every
+            // space is a non-breaking space (&nbsp;) so the title can never wrap onto a second line, and
+            // the font is one step smaller (fontSize-m) so the whole title fits in the box width.
+            // The sub-lines are padded with &nbsp; so the box stays wide enough for all of them.
+            const string pad = "&nbsp;&nbsp;&nbsp;&nbsp;";
+            var sb = new StringBuilder();
+            // Big title on two deliberate short lines: each line is narrow enough to fit the box at the
+            // largest font, so it stays easy to read without ever wrapping unexpectedly.
+            sb.Append($"<font color='#5ce075' class='fontSize-xl'><b>{pad}SLEEPER{pad}</b></font><br>");
+            sb.Append($"<font color='#5ce075' class='fontSize-xl'><b>{pad}&raquo;&nbsp;WINS&nbsp;&laquo;{pad}</b></font><br>");
+            sb.Append($"<font color='#e6f5ea' class='fontSize-s'>{pad}The&nbsp;sleeper&nbsp;defused&nbsp;the&nbsp;bomb.{pad}</font>");
+
+            if (_mvpIsMole)
+            {
+                sb.Append($"<br><font color='#9be8ad' class='fontSize-s'>MVP:&nbsp;<b>Unidentified&nbsp;Sleeper</b></font>");
+            }
+            else if (!string.IsNullOrEmpty(_mvpName))
+            {
+                var safeName = WebUtility.HtmlEncode(_mvpName).Replace(" ", "&nbsp;");
+                sb.Append($"<br><font color='#9be8ad' class='fontSize-s'>MVP:&nbsp;<b>{safeName}</b></font>");
+            }
+
+            _winPanelHtml = sb.ToString();
         }
 
-        // Trailing line breaks push CS2's bottom-anchored center HUD box upward toward the middle of the screen
-        sb.Append("<br><br><br>");
-
-        var html = sb.ToString();
         foreach (var p in Utilities.GetPlayers())
         {
             if (p != null && p.IsValid && !p.IsBot)
-                p.PrintToCenterHtml(html);
+                p.PrintToCenterHtml(_winPanelHtml);
         }
     }
 
@@ -1004,61 +1018,83 @@ public sealed class SleeperEngine
         catch { }
     }
 
+    // ---- econ attribute helper ----
+    // CS2 has no managed way to add item attributes, so this calls the engine's
+    // CAttributeList::SetOrAddAttributeValueByName directly. If a CS2 update breaks the signature the
+    // call simply fails once and the paint is skipped (gloves/knife still change model).
+    private const string AttrSigWindows = "48 89 4C 24 ? 53 41 55 41 56";
+    private const string AttrSigLinux = "55 48 89 E5 41 57 41 56 41 55 49 89 FD 41 54 53 48 89 F3 48 83 EC ? F3 0F 11 85";
+    private static MemoryFunctionVoid<nint, string, float> _setAttr;
+    private static bool _setAttrBroken;
+    private static ulong _nextItemId = 65578;
+
+    private static void SetAttr(CAttributeList list, string name, float value)
+    {
+        if (_setAttrBroken || list == null) return;
+        try
+        {
+            _setAttr ??= new MemoryFunctionVoid<nint, string, float>(
+                RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? AttrSigWindows : AttrSigLinux);
+            _setAttr.Invoke(list.Handle, name, value);
+        }
+        catch
+        {
+            _setAttrBroken = true;
+        }
+    }
+
+    private static void StampItemId(CEconItemView item, CCSPlayerController p)
+    {
+        var id = _nextItemId++;
+        item.ItemID = id;
+        item.ItemIDLow = (uint)(id & 0xFFFFFFFF);
+        item.ItemIDHigh = (uint)(id >> 32);
+        item.AccountID = (uint)p.SteamID;
+    }
+
+    private const string GloveBodygroup = "first_or_third_person";
+
     private void ApplyRedGloves(CCSPlayerController p, CCSPlayerPawn pawn)
     {
         var (gloveDefIndex, glovePaintKit) = ResolveRedGloves(_cfg.MoleGloves);
 
-        CEconWearable wearable = null;
-        if (pawn.MyWearables.Count > 0 && pawn.MyWearables[0].Value != null && pawn.MyWearables[0].Value.IsValid)
-            wearable = pawn.MyWearables[0].Value;
-        else
-            wearable = Utilities.CreateEntityByName<CEconWearable>("wearable_item");
+        // Gloves live on the pawn's own EconGloves item (not a wearable entity).
+        var item = pawn.EconGloves;
+        item.NetworkedDynamicAttributes.Attributes.RemoveAll();
+        item.AttributeList.Attributes.RemoveAll();
 
-        if (wearable == null || !wearable.IsValid) return;
+        item.ItemDefinitionIndex = gloveDefIndex;
+        StampItemId(item, p);
+        item.EntityQuality = 3;
 
-        wearable.AttributeManager.Item.ItemDefinitionIndex = gloveDefIndex;
-        wearable.AttributeManager.Item.ItemID = 16384;
-        wearable.AttributeManager.Item.ItemIDLow = 16384;
-        wearable.AttributeManager.Item.ItemIDHigh = 16384;
-        wearable.AttributeManager.Item.AccountID = (uint)p.SteamID;
-        wearable.AttributeManager.Item.EntityQuality = 3;
-        wearable.AttributeManager.Item.Initialized = true;
+        SetAttr(item.NetworkedDynamicAttributes, "set item texture prefab", glovePaintKit);
+        SetAttr(item.NetworkedDynamicAttributes, "set item texture seed", 0f);
+        SetAttr(item.NetworkedDynamicAttributes, "set item texture wear", 0.001f);
+        SetAttr(item.AttributeList, "set item texture prefab", glovePaintKit);
+        SetAttr(item.AttributeList, "set item texture seed", 0f);
+        SetAttr(item.AttributeList, "set item texture wear", 0.001f);
 
-        wearable.FallbackPaintKit = glovePaintKit;
-        wearable.FallbackSeed = 0;
-        wearable.FallbackWear = 0.001f;
+        item.Initialized = true;
 
-        if (pawn.MyWearables.Count == 0)
-            wearable.DispatchSpawn();
+        unchecked { pawn.EconGlovesChanged++; }
+        Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
+        Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
 
-        wearable.AcceptInput("FollowEntity", pawn, wearable, "!activator");
-        pawn.AcceptInput("SetBodyGroup", null, null, "default_gloves,1");
-
-        Dirty(wearable, "CEconEntity", "m_AttributeManager");
-        Dirty(wearable, "CEconEntity", "m_nFallbackPaintKit");
-        Dirty(wearable, "CEconEntity", "m_flFallbackWear");
-        Dirty(pawn, "CBasePlayerPawn", "m_hMyWearables");
-
-        // Cycle active weapon to force the first-person viewmodel to refresh the gloves
-        _host.AddTimer(0.05f, () =>
+        // Hide the agent's built-in hands (choice 1), otherwise the econ gloves never show.
+        // Going through 0 first forces the change to be sent to clients.
+        pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},0");
+        _host.AddTimer(0.2f, () =>
         {
             if (p == null || !p.IsValid || !Alive(p)) return;
-            var active = P(p)?.WeaponServices?.ActiveWeapon.Value;
-            if (active != null && active.IsValid)
-            {
-                p.ExecuteClientCommand("lastinv");
-                _host.AddTimer(0.05f, () =>
-                {
-                    if (p != null && p.IsValid && Alive(p))
-                        p.ExecuteClientCommand("lastinv");
-                });
-            }
+            var pw = P(p);
+            if (pw == null || !pw.IsValid) return;
+            pw.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},1");
         });
     }
 
     private void ApplySpecialKnife(CCSPlayerController p, CCSPlayerPawn pawn)
     {
-        var (knifeDesigner, knifeDefIndex) = ResolveSpecialKnife(_cfg.MoleKnife);
+        var (_, knifeDefIndex) = ResolveSpecialKnife(_cfg.MoleKnife);
 
         var weapons = pawn.WeaponServices?.MyWeapons;
         if (weapons != null)
@@ -1076,9 +1112,11 @@ public sealed class SleeperEngine
             }
         }
 
-        p.GiveNamedItem(knifeDesigner);
+        // Every knife is a plain "weapon_knife" entity; the model comes from its subclass/def index.
+        // Giving "weapon_knife_karambit" by name only gives the default knife with a wrong def index.
+        p.GiveNamedItem("weapon_knife");
 
-        _host.AddTimer(0.05f, () =>
+        _host.AddTimer(0.1f, () =>
         {
             if (p == null || !p.IsValid || !Alive(p)) return;
             var currentPawn = P(p);
@@ -1098,20 +1136,27 @@ public sealed class SleeperEngine
                 }
             }
 
-            if (foundKnife == null)
-            {
-                p.GiveNamedItem("weapon_knife_t");
-                return;
-            }
+            if (foundKnife == null) return;
 
-            foundKnife.AttributeManager.Item.ItemDefinitionIndex = knifeDefIndex;
-            foundKnife.AttributeManager.Item.EntityQuality = 3;
-            foundKnife.AttributeManager.Item.ItemID = 16384;
-            foundKnife.AttributeManager.Item.ItemIDLow = 16384;
-            foundKnife.AttributeManager.Item.ItemIDHigh = 16384;
-            foundKnife.AttributeManager.Item.AccountID = (uint)p.SteamID;
-            foundKnife.AttributeManager.Item.Initialized = true;
+            var item = foundKnife.AttributeManager.Item;
+            if (item.ItemDefinitionIndex != knifeDefIndex)
+                foundKnife.AcceptInput("ChangeSubclass", value: knifeDefIndex.ToString());
+
+            item.ItemDefinitionIndex = knifeDefIndex;
+            item.EntityQuality = 3; // "unusual" quality, required for the knife model to be used
+            StampItemId(item, p);
+            item.AttributeList.Attributes.RemoveAll();
+            item.NetworkedDynamicAttributes.Attributes.RemoveAll();
+            item.Initialized = true;
             Dirty(foundKnife, "CEconEntity", "m_AttributeManager");
+
+            // If the sleeper is holding the knife right now, re-equip it so the new viewmodel loads.
+            var active = currentPawn.WeaponServices?.ActiveWeapon.Value;
+            if (active == null || !active.IsValid ||
+                active.DesignerName.StartsWith("weapon_knife", StringComparison.OrdinalIgnoreCase))
+            {
+                p.ExecuteClientCommand("slot3");
+            }
         });
     }
 
