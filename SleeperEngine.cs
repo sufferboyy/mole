@@ -61,7 +61,6 @@ public sealed class SleeperEngine
             ? SleeperMode.Infected
             : SleeperMode.Standard;
 
-        _host.RegisterListener<Listeners.CheckTransmit>(OnCheckTransmit);
         _host.RegisterEventHandler<EventRoundStart>(OnRoundStart);
         _host.RegisterEventHandler<EventRoundFreezeEnd>(OnFreezeEnd);
         _host.RegisterEventHandler<EventBombDefused>(OnBombDefused);
@@ -146,7 +145,6 @@ public sealed class SleeperEngine
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _moleWonRound = false;
         _winPanelHtml = null;
-        ClearWinTitle();
         _intelSuspects.Clear();
         _rolesAssigned = false;
         _droneCooldownUntil = 0f;
@@ -351,8 +349,7 @@ public sealed class SleeperEngine
             Pay(ct, _cfg.CtHelperReward);
 
         _nextMole = _mole;
-        _moleWonRound = true;
-        ShowWinTitle();
+        _moleWonRound = true;   // suppresses stock panel & renders custom green SLEEPER WINS panel
 
         Utilities.GetGameRules()?.TerminateRound(5f, RoundEndReason.BombDefused);
     }
@@ -489,12 +486,17 @@ public sealed class SleeperEngine
     private const string SleeperWinSubtitle = "The Sleeper defused the bomb.";
     private ulong _maskedMoleOriginalSteamId;
 
-    // The stock banner text is built client-side and can't be edited; this hook only logs.
+    // Keep the stock ROUND WON / ROUND LOST banner, but replace its subtitle line.
     private HookResult OnWinPanel(EventCsWinPanelRound e, GameEventInfo info)
     {
         if (!_moleWonRound) return HookResult.Continue;
 
         Log($"cs_win_panel_round hook fired; funfact was '{e.FunfactToken}'");
+        e.FunfactToken = SleeperWinSubtitle;
+        e.FunfactPlayer = null;
+        e.FunfactData1 = 0;
+        e.FunfactData2 = 0;
+        e.FunfactData3 = 0;
         return HookResult.Continue;
     }
 
@@ -534,109 +536,25 @@ public sealed class SleeperEngine
         return HookResult.Continue;
     }
 
-    // Center-HTML box is a fixed ~300px region that clips content and ignores bigger fonts, so it
-    // can't hold a large title. Flip to true to also show it.
-    private const bool UseCenterHtmlFallback = false;
     private string _winPanelHtml;
 
+    // The stock ROUND WON / ROUND LOST banner cannot be re-worded from a server plugin, so this big
+    // panel is what tells everyone the sleeper won.
     private void DrawMoleWinPanel()
     {
-        if (!UseCenterHtmlFallback) return;
         if (_winPanelHtml == null)
         {
-            const string pad = "&nbsp;&nbsp;";
-            _winPanelHtml =
-                $"<font color='#5ce075' class='fontSize-l'><b>{pad}SLEEPER&nbsp;WINS{pad}</b></font><br>" +
-                $"<font color='#e6f5ea' class='fontSize-s'>The&nbsp;Sleeper&nbsp;defused&nbsp;the&nbsp;bomb.</font>";
+            // Non-breaking spaces keep the title on a single line.
+            var sb = new StringBuilder();
+            sb.Append("<font color='#5ce075' class='fontSize-m'><b>&raquo;&nbsp;SLEEPER&nbsp;WINS&nbsp;&laquo;</b></font><br>");
+            sb.Append("<font color='#ffffff' class='fontSize-s'>The&nbsp;Sleeper&nbsp;defused&nbsp;the&nbsp;bomb.</font>");
+            _winPanelHtml = sb.ToString();
         }
+
         foreach (var p in Utilities.GetPlayers())
-            if (p != null && p.IsValid && !p.IsBot) p.PrintToCenterHtml(_winPanelHtml);
-    }
-
-    // ---- big on-screen title (world text placed in front of each player's view) ----
-    // One pair of point_worldtext entities per human player, placed along their view direction and
-    // set to always face them, visible only to that player via CheckTransmit.
-    private readonly Dictionary<uint, int> _winTextOwner = new();   // entity index -> owner slot
-    private readonly List<CPointWorldText> _winTexts = new();
-
-    private void ShowWinTitle()
-    {
-        ClearWinTitle();
-        foreach (var viewer in Utilities.GetPlayers())
         {
-            try
-            {
-                if (viewer == null || !viewer.IsValid || viewer.IsBot) continue;
-                var vp = P(viewer);
-                if (vp == null || vp.AbsOrigin == null) continue;
-
-                var ang = vp.EyeAngles;
-                double pitch = ang.X * Math.PI / 180.0, yaw = ang.Y * Math.PI / 180.0;
-                float fx = (float)(Math.Cos(pitch) * Math.Cos(yaw));
-                float fy = (float)(Math.Cos(pitch) * Math.Sin(yaw));
-                float fz = (float)(-Math.Sin(pitch));
-
-                const float dist = 90f;
-                float eyeZ = vp.AbsOrigin.Z + 64f;
-                float cx = vp.AbsOrigin.X + fx * dist;
-                float cy = vp.AbsOrigin.Y + fy * dist;
-                float cz = eyeZ + fz * dist;
-
-                SpawnWinText(viewer, "SLEEPER WINS", 72f, 0.22f, cx, cy, cz + 9f,
-                    System.Drawing.Color.FromArgb(255, 92, 224, 117));
-                SpawnWinText(viewer, SleeperWinSubtitle, 30f, 0.22f, cx, cy, cz - 5f,
-                    System.Drawing.Color.FromArgb(255, 235, 245, 238));
-                SpawnWinText(viewer, "MVP: Unidentified Sleeper", 24f, 0.22f, cx, cy, cz - 13f,
-                    System.Drawing.Color.FromArgb(255, 155, 232, 173));
-            }
-            catch (Exception ex) { Log($"win title FAILED for a viewer: {ex.GetType().Name}: {ex.Message}"); }
-        }
-    }
-
-    private void SpawnWinText(CCSPlayerController viewer, string text, float fontSize, float unitsPerPx,
-        float x, float y, float z, System.Drawing.Color color)
-    {
-        var wt = Utilities.CreateEntityByName<CPointWorldText>("point_worldtext");
-        if (wt == null || !wt.IsValid) { Log("win title FAILED: could not create point_worldtext"); return; }
-
-        wt.MessageText = text;
-        wt.Enabled = true;
-        wt.Fullbright = true;
-        wt.FontSize = fontSize;
-        wt.WorldUnitsPerPx = unitsPerPx;
-        wt.Color = color;
-        wt.JustifyHorizontal = PointWorldTextJustifyHorizontal_t.POINT_WORLD_TEXT_JUSTIFY_HORIZONTAL_CENTER;
-        wt.JustifyVertical = PointWorldTextJustifyVertical_t.POINT_WORLD_TEXT_JUSTIFY_VERTICAL_CENTER;
-        wt.ReorientMode = PointWorldTextReorientMode_t.POINT_WORLD_TEXT_REORIENT_AROUND_UP;
-        wt.DispatchSpawn();
-        wt.Teleport(new Vector(x, y, z), new QAngle(0, 0, 0), new Vector(0, 0, 0));
-
-        _winTexts.Add(wt);
-        _winTextOwner[wt.Index] = viewer.Slot;
-    }
-
-    private void ClearWinTitle()
-    {
-        foreach (var wt in _winTexts)
-        {
-            try { if (wt != null && wt.IsValid) wt.Remove(); } catch { }
-        }
-        _winTexts.Clear();
-        _winTextOwner.Clear();
-    }
-
-    private void OnCheckTransmit(CCheckTransmitInfoList infoList)
-    {
-        if (_winTexts.Count == 0) return;
-        foreach (var (info, player) in infoList)
-        {
-            if (player == null) continue;
-            foreach (var wt in _winTexts)
-            {
-                if (wt == null || !wt.IsValid) continue;
-                if (_winTextOwner.TryGetValue(wt.Index, out var owner) && owner != player.Slot)
-                    info.TransmitEntities.Remove(wt);
-            }
+            if (p != null && p.IsValid && !p.IsBot)
+                p.PrintToCenterHtml(_winPanelHtml);
         }
     }
 
