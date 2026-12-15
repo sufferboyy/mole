@@ -364,14 +364,14 @@ public sealed class SleeperEngine
 
         WinForCTs();
 
-        // Give the engine a couple of frames to award the point from m_bBombDefused, then close the
-        // round. Two attempts because a deferred round end is the failure mode being guarded against.
+        // The engine awards the point from m_bBombDefused. These timers only close the round out.
         _host.AddTimer(0.25f, FinishRoundEnd);
         _host.AddTimer(1.25f, FinishRoundEnd);
     }
 
     // The engine's win check reads m_bBombPlanted && m_bBombDefused on the GAME RULES (not the entity).
-    // Setting the rules flag is what makes the engine award the CT point by itself.
+    // Setting the rules flag is what makes the engine award the CT point by itself; BombPlanted is left
+    // true here so that check can run.
     private void WinForCTs()
     {
         var bomb = Utilities.FindAllEntitiesByDesignerName<CPlantedC4>("planted_c4").FirstOrDefault();
@@ -399,9 +399,8 @@ public sealed class SleeperEngine
         Log($"WinForCTs: planted={rules.BombPlanted} defused={rules.BombDefused} winner={rules.RoundEndWinnerTeam} ctScore={_ctScoreAtWin}");
     }
 
-    // Closes the round. While m_bBombPlanted stays true the engine's check re-terminates every frame,
-    // pushing the 5s end out forever and letting the round timer run down instead of ending. Clearing
-    // the planted flag stops that loop so a single TerminateRound can land.
+    // Closes the round. Score is only written when the engine did not already award it, so the point is
+    // never doubled. BombPlanted is cleared last, after the terminate has been requested.
     private void FinishRoundEnd()
     {
         if (!_sleeperDefused || !_moleWonRound) return;
@@ -411,26 +410,27 @@ public sealed class SleeperEngine
         if (rules == null) return;
 
         int now = CtScore();
-        if (now >= 0 && now == _ctScoreAtWin)
-        {
-            Log("engine did not award the point; awarding it manually");
-            AwardCtRoundWin();
-        }
-        else if (now > _ctScoreAtWin)
-        {
+        bool awardedByEngine = _ctScoreAtWin >= 0 && now > _ctScoreAtWin;
+
+        if (awardedByEngine)
             Log($"point already awarded by the engine ({_ctScoreAtWin} -> {now})");
-        }
+        else
+            AwardCtRoundWin();
 
         try { rules.RoundEndWinnerTeam = 3; } catch { }
         try { rules.RoundWinStatus = 2; } catch { }
         try { rules.RoundEndReason = (int)RoundEndReason.BombDefused; } catch { }
-        try { rules.BombPlanted = false; } catch { }   // stops the per-frame re-terminate loop
 
         rules.TerminateRound(5f, RoundEndReason.BombDefused);
+
+        // Clear the planted flag after the terminate so the engine's win check stops re-firing and
+        // cannot keep pushing the round end back.
+        try { rules.BombPlanted = false; } catch { }
+
         Log($"round terminated for CTs (ctScore={CtScore()})");
     }
 
-    // Entity-level re-assert only; the rules flags are left alone here so the planted flag stays cleared.
+    // Entity-level re-assert only.
     private void HoldDefusedState()
     {
         if (!_sleeperDefused) return;
@@ -445,9 +445,10 @@ public sealed class SleeperEngine
         if (_roundEnded) return;
 
         var rules = Utilities.GetGameRules();
-        if (rules != null && rules.RoundEndWinnerTeam != 3)
+        if (rules != null)
         {
-            try { rules.RoundEndWinnerTeam = 3; } catch { }
+            try { rules.BombDefused = true; } catch { }
+            if (rules.RoundEndWinnerTeam != 3) { try { rules.RoundEndWinnerTeam = 3; } catch { } }
         }
     }
 
@@ -701,8 +702,8 @@ public sealed class SleeperEngine
     {
         _roundLive = false;
 
-        // The sleeper's own win already paid out and defused the bomb; don't charge the penalty.
-        // This does NOT mean the round has ended, so it must not cancel FinishRoundEnd.
+        // Only marks the payout as done. It must NOT set _roundEnded: a fired bomb_defused does not
+        // mean the round has ended, and cancelling FinishRoundEnd was what left the round running.
         if (_sleeperDefused)
         {
             Log("bomb_defused fired from the engine");
