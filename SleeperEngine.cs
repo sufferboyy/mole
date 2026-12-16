@@ -243,8 +243,6 @@ public sealed class SleeperEngine
         if (_streak > 0)
         {
             _mole.PrintToChat($" {Green}[Game]{Default} You survived. Streak: {_streak}.");
-            if (_streak >= 3) Server.PrintToChatAll(
-                $" {Green}[Game]{Default} {Yellow}{_mole.PlayerName}{Default} is on a {_streak}-round sleeper streak.");
         }
 
         var decoyPool = ts.Where(p => p.Slot != _mole.Slot).ToList();
@@ -854,9 +852,6 @@ public sealed class SleeperEngine
 
         if (_decoy != null && victim.Slot == _decoy.Slot) _decoy = null;
 
-        if (_cfg.RevealToSpectators && _mole != null)
-            victim.PrintToChat($" {Green}[Game]{Default} Spectating: the sleeper is {Yellow}{_mole.PlayerName}{Default}.");
-
         if (_mole == null || victim.Slot != _mole.Slot) return HookResult.Continue;
 
         _streak = 0;
@@ -882,7 +877,7 @@ public sealed class SleeperEngine
             }
         }
 
-        Server.PrintToChatAll($" {Green}[Game]{Default} The sleeper, {Yellow}{_mole.PlayerName}{Default}, is down. " +
+        Server.PrintToChatAll($" {Green}[Game]{Default} The sleeper is down. " +
                               $"{LightBlue}CTs must defuse themselves.");
         return HookResult.Continue;
     }
@@ -1262,12 +1257,8 @@ public sealed class SleeperEngine
         try { Server.PrintToConsole($"[Sleeper] {msg}"); } catch { }
     }
 
-    private static void GearLog(CCSPlayerController p, string msg)
-    {
-        Log(msg);
-        if (!DebugLogging) return;
-        try { if (p != null && p.IsValid && !p.IsBot) p.PrintToChat($" [Sleeper debug] {msg}"); } catch { }
-    }
+    // Server console only. Never sent to player chat.
+    private static void GearLog(CCSPlayerController p, string msg) => Log(msg);
 
     private void Gear(CCSPlayerController p)
     {
