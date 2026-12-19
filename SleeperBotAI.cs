@@ -111,8 +111,11 @@ public sealed class SleeperBotAI
     private Vector _activeMeetPos;
     private float _activeMeetUntil;
     private readonly HashSet<int> _ctMeetArrivedTs = new();
+    private int _meetSenderSlot = -1;
+    private readonly List<Vector> _ctMeetPath = new();
+    private float _ctMeetNextPathTime;
 
-    // Recipient bot state (only the recipient bot paths to the callout; CT bots stay put)
+    // Recipient bot state (only the recipient + the calling CT path to the spot)
     private int _recipientMeetSlot = -1;
     private Vector _recipientMeetPos;
     private float _recipientMeetUntil;
@@ -160,11 +163,11 @@ public sealed class SleeperBotAI
 
     private sealed class BotPersonality
     {
-        public float ReactionTime;   // 0.30 - 0.90s
-        public float Chattiness;     // 0.15 - 0.85
-        public float Paranoia;       // 0.20 - 0.85
-        public float Caution;        // 0.25 - 0.95
-        public float Attention;      // 0.25 - 0.90
+        public float ReactionTime;
+        public float Chattiness;
+        public float Paranoia;
+        public float Caution;
+        public float Attention;
     }
 
     private sealed class BotMemory
@@ -306,6 +309,9 @@ public sealed class SleeperBotAI
         _activeMeetPos = null;
         _activeMeetUntil = 0f;
         _ctMeetArrivedTs.Clear();
+        _meetSenderSlot = -1;
+        _ctMeetPath.Clear();
+        _ctMeetNextPathTime = 0f;
         _recipientMeetSlot = -1;
         _recipientMeetPos = null;
         _recipientMeetUntil = 0f;
@@ -344,6 +350,7 @@ public sealed class SleeperBotAI
         _freezeActive = true;
         _sleeperPath.Clear();
         _decoyPath.Clear();
+        _ctMeetPath.Clear();
         ReleaseAllBotUse();
         CancelCtTakeoverDefuse();
     }
@@ -358,6 +365,7 @@ public sealed class SleeperBotAI
         _lastPlayerNode.Remove(slot);
         _ctMeetArrivedTs.Remove(slot);
         if (_recipientMeetSlot == slot) { _recipientMeetSlot = -1; _recipientMeetPos = null; }
+        if (_meetSenderSlot == slot) _meetSenderSlot = -1;
         if (_ctTakeoverDefuserSlot == slot) CancelCtTakeoverDefuse();
     }
 
@@ -436,11 +444,9 @@ public sealed class SleeperBotAI
 
         var players = GetValidPlayers();
 
-        // CTs must not shoot the Sleeper once the defusal is done
         foreach (var ct in players.Where(p => p.IsBot && p.TeamNum == 3 && SleeperEngine.IsAlive(p)))
             LockBotFire(ct, 20);
 
-        // Terrorists turn on the Sleeper and fire their actual weapon
         foreach (var bot in players.Where(p => p.IsBot && p.TeamNum == 2 && p.Slot != mole.Slot && SleeperEngine.IsAlive(p)))
         {
             var bp = SleeperEngine.GetPawn(bot);
@@ -454,20 +460,14 @@ public sealed class SleeperBotAI
 
             if (dist > 700f || dz > 120f) continue;
 
-            // Aim at the Sleeper's upper body
             var targetPos = new Vector(mp.AbsOrigin.X, mp.AbsOrigin.Y, mp.AbsOrigin.Z + 44f);
             var fromPos = new Vector(bp.AbsOrigin.X, bp.AbsOrigin.Y, bp.AbsOrigin.Z + 64f);
             float yaw = YawTo(fromPos, targetPos);
             float horizDist = MathF.Max(1f, Dist2D(fromPos, targetPos));
             float pitch = -MathF.Atan2(targetPos.Z - fromPos.Z, horizDist) * (180f / MathF.PI);
 
-            try
-            {
-                bp.Teleport(null, new QAngle(pitch, yaw, 0f), null);
-            }
-            catch { }
+            try { bp.Teleport(null, new QAngle(pitch, yaw, 0f), null); } catch { }
 
-            // Ensure the bot's weapon is allowed to fire immediately and press Attack
             var weapon = bp.WeaponServices?.ActiveWeapon?.Value;
             if (weapon != null && weapon.IsValid)
             {
@@ -698,8 +698,11 @@ public sealed class SleeperBotAI
         _activeMeetLocation = location;
         _activeMeetUntil = now + 35f;
         _ctMeetArrivedTs.Clear();
+        _meetSenderSlot = sender != null && sender.IsValid ? sender.Slot : -1;
+        _ctMeetPath.Clear();
+        _ctMeetNextPathTime = 0f;
 
-        // The location arrives pre-resolved by the engine. Only fall back to the sender position if it is missing.
+        // Location arrives pre-resolved by the engine. Only fall back to the sender position if it is missing.
         if (meetPos != null)
             _activeMeetPos = new Vector(meetPos.X, meetPos.Y, meetPos.Z);
         else if (sender != null && sender.IsValid && SleeperEngine.GetPawn(sender)?.AbsOrigin is Vector sp)
@@ -707,7 +710,7 @@ public sealed class SleeperBotAI
         else
             _activeMeetPos = null;
 
-        // CT bots do NOT move to the spot. Only the recipient bot pathfinds there.
+        // Only the recipient bot converges; every other CT bot stays put.
         if (recipient != null && recipient.IsValid && recipient.IsBot && SleeperEngine.IsAlive(recipient) && _activeMeetPos != null)
         {
             _recipientMeetSlot = recipient.Slot;
@@ -720,6 +723,19 @@ public sealed class SleeperBotAI
             _decoyNextPathTime = 0f;
         }
     }
+
+    // Converge point: the CT who called the meet while he is alive, otherwise the callout itself.
+    private Vector GetMeetTarget()
+    {
+        var sender = FindPlayerBySlot(_meetSenderSlot);
+        if (sender != null && sender.IsValid && sender.TeamNum == 3 && SleeperEngine.IsAlive(sender) &&
+            SleeperEngine.GetPawn(sender)?.AbsOrigin is Vector sp)
+            return sp;
+        return _recipientMeetPos;
+    }
+
+    private bool IsMeetActiveFor(int slot) =>
+        _recipientMeetSlot == slot && _recipientMeetPos != null && Server.CurrentTime < _recipientMeetUntil;
 
     public void OnHumanSuspectVote(CCSPlayerController voter, CCSPlayerController target)
     {
@@ -739,6 +755,7 @@ public sealed class SleeperBotAI
         _holdingUseSlots.Remove(victim.Slot);
         _ctMeetArrivedTs.Remove(victim.Slot);
         if (_recipientMeetSlot == victim.Slot) { _recipientMeetSlot = -1; _recipientMeetPos = null; }
+        if (_meetSenderSlot == victim.Slot) _meetSenderSlot = -1;
         if (_ctTakeoverDefuserSlot == victim.Slot) CancelCtTakeoverDefuse();
 
         foreach (var ct in GetValidPlayers().Where(p => p.IsBot && p.TeamNum == 3 && SleeperEngine.IsAlive(p)))
@@ -783,7 +800,6 @@ public sealed class SleeperBotAI
                 }
             }
 
-            // Sleeper bot must never harm CTs under any circumstance
             if (attacker.IsBot && mole != null && attacker.Slot == mole.Slot)
             {
                 RefundDamage(victim, dmgHealth, dmgArmor);
@@ -886,10 +902,37 @@ public sealed class SleeperBotAI
         var pawn = SleeperEngine.GetPawn(bot);
         if (pawn?.AbsOrigin == null) return;
 
-        // Already actively defusing — stay locked on bomb and sweep watch toward Ts
         if (_engine.IsMoleDefusing && bomb != null && _holdingUseSlots.Contains(bot.Slot))
         {
             ScanEntrancesWhileDefusing(bot, pawn, bomb.AbsOrigin!, players, now);
+            return;
+        }
+
+        // Meet response runs before every other plan so a bomb carrier still answers the call
+        if (!_bombPlanted && IsMeetActiveFor(bot.Slot))
+        {
+            _holdingUseSlots.Remove(bot.Slot);
+
+            var target = GetMeetTarget() ?? _recipientMeetPos;
+            if (target != null && Dist2D(pawn.AbsOrigin, target) > 110f)
+            {
+                SteerSmartToward(bot, pawn, target, 235f, now, _sleeperPath, ref _sleeperNextPathTime);
+                return;
+            }
+
+            if (_cachedCarrierSlot != bot.Slot)
+            {
+                if (_recipientMeetArrivedAt < 0f) _recipientMeetArrivedAt = now;
+                float sweep = MathF.Sin(now * 1.3f) * 45f;
+                ZeroHorizontalVelocity(pawn, NormalizeYaw(GetYaw(pawn) + sweep * 0.08f));
+                if (now - _recipientMeetArrivedAt >= 9f)
+                {
+                    _recipientMeetPos = null;
+                    _recipientMeetSlot = -1;
+                }
+                return;
+            }
+            // Carrying the bomb on the callout: leave native plant AI to work
             return;
         }
 
@@ -897,39 +940,12 @@ public sealed class SleeperBotAI
         {
             _holdingUseSlots.Remove(bot.Slot);
 
-            // Respond to a CT !meet call before the carrier branch so a bomb carrier still walks to the spot
-            if (_recipientMeetSlot == bot.Slot && _recipientMeetPos != null && now < _recipientMeetUntil)
-            {
-                float dMeet = Dist2D(pawn.AbsOrigin, _recipientMeetPos);
-                if (dMeet > 130f)
-                {
-                    SteerSmartToward(bot, pawn, _recipientMeetPos, 220f, now, _sleeperPath, ref _sleeperNextPathTime);
-                    return;
-                }
-
-                if (_cachedCarrierSlot != bot.Slot)
-                {
-                    if (_recipientMeetArrivedAt < 0f) _recipientMeetArrivedAt = now;
-                    float sweep = MathF.Sin(now * 1.3f) * 45f;
-                    ZeroHorizontalVelocity(pawn, NormalizeYaw(GetYaw(pawn) + sweep * 0.08f));
-                    if (now - _recipientMeetArrivedAt >= 6.5f)
-                    {
-                        _recipientMeetPos = null;
-                        _recipientMeetSlot = -1;
-                    }
-                    return;
-                }
-                // Carrying the bomb and already on the callout: fall through so native plant AI can work
-            }
-
-            // If Sleeper already has the bomb, let CS2's native navmesh AI walk them to a bombsite & plant
             if (_cachedCarrierSlot == bot.Slot)
             {
                 if (_sleeperCarriedBombSince < 0f) _sleeperCarriedBombSince = now;
                 return;
             }
 
-            // Randomized StealAndPlant plan
             if (_sleeperPlan == SleeperPlan.StealAndPlant && _cachedCarrierSlot >= 0 && _cachedCarrierSlot != bot.Slot && now >= _sleeperStealReadyAt)
             {
                 var carrier = players.FirstOrDefault(p => p.Slot == _cachedCarrierSlot && SleeperEngine.IsAlive(p));
@@ -960,11 +976,9 @@ public sealed class SleeperBotAI
                 }
             }
 
-            // Let CS2's native bot AI handle movement/aim smoothly; TickFireSuppression prevents attacking CTs
             return;
         }
 
-        // Bomb IS planted: match SleeperEngine's 3D radius check so the bot always walks fully inside range
         var bombPos = bomb.AbsOrigin;
         float dist3D = Dist3D(pawn.AbsOrigin, bombPos);
         float enterRadius = MathF.Max(45f, _cfg.Radius - 10f);
@@ -997,7 +1011,6 @@ public sealed class SleeperBotAI
         if (!_sleeperScanInit)
         {
             _sleeperScanInit = true;
-            // Watch toward the nearest Terrorist (not CTs)
             var watchTarget = players
                 .Where(p => p.TeamNum == 2 && p.Slot != bot.Slot && SleeperEngine.IsAlive(p))
                 .Select(p => SleeperEngine.GetPawn(p)?.AbsOrigin)
@@ -1043,26 +1056,26 @@ public sealed class SleeperBotAI
             return;
         }
 
-        // If Decoy accidentally received the 20% misrouted !meet message, act on it before plant
-        if (!_bombPlanted && _recipientMeetSlot == bot.Slot && _recipientMeetPos != null && now < _recipientMeetUntil)
+        // Misrouted meet message: answer before the plant plan
+        if (!_bombPlanted && IsMeetActiveFor(bot.Slot))
         {
             _holdingUseSlots.Remove(bot.Slot);
             _decoyCurrentlyHolding = false;
-            float dMeet = Dist2D(pawn.AbsOrigin, _recipientMeetPos);
-            if (dMeet > 130f)
+
+            var target = GetMeetTarget() ?? _recipientMeetPos;
+            if (target != null && Dist2D(pawn.AbsOrigin, target) > 110f)
             {
-                SteerSmartToward(bot, pawn, _recipientMeetPos, 220f, now, _decoyPath, ref _decoyNextPathTime);
+                SteerSmartToward(bot, pawn, target, 235f, now, _decoyPath, ref _decoyNextPathTime);
+                return;
             }
-            else
+
+            if (_recipientMeetArrivedAt < 0f) _recipientMeetArrivedAt = now;
+            float sweep = MathF.Sin(now * 1.3f) * 45f;
+            ZeroHorizontalVelocity(pawn, NormalizeYaw(GetYaw(pawn) + sweep * 0.08f));
+            if (now - _recipientMeetArrivedAt >= 9f)
             {
-                if (_recipientMeetArrivedAt < 0f) _recipientMeetArrivedAt = now;
-                float sweep = MathF.Sin(now * 1.3f) * 45f;
-                ZeroHorizontalVelocity(pawn, NormalizeYaw(GetYaw(pawn) + sweep * 0.08f));
-                if (now - _recipientMeetArrivedAt >= 6.5f)
-                {
-                    _recipientMeetPos = null;
-                    _recipientMeetSlot = -1;
-                }
+                _recipientMeetPos = null;
+                _recipientMeetSlot = -1;
             }
             return;
         }
@@ -1224,12 +1237,14 @@ public sealed class SleeperBotAI
         foreach (var bot in aliveTs.Where(p => p.IsBot))
         {
             bool isSleeper = mole != null && bot.Slot == mole.Slot;
+            bool isMeetRecipient = IsMeetActiveFor(bot.Slot);
             var mem = GetMemory(bot.Slot);
             var pers = GetPersonality(bot);
             var pawn = SleeperEngine.GetPawn(bot);
             if (pawn?.AbsOrigin == null) continue;
 
-            if (marked != null && marked.Slot != bot.Slot && SleeperEngine.IsAlive(marked) && !isSleeper)
+            // Don't drag the recipient away from its meet approach
+            if (!isMeetRecipient && marked != null && marked.Slot != bot.Slot && SleeperEngine.IsAlive(marked) && !isSleeper)
             {
                 var mp = SleeperEngine.GetPawn(marked);
                 if (mp?.AbsOrigin != null)
@@ -1241,7 +1256,6 @@ public sealed class SleeperBotAI
                 }
             }
 
-            // Continuously suspect Sleeper or Decoy if seen actively defusing
             CCSPlayerController activeDefuser =
                 _engine.IsMoleDefusing ? mole :
                 _engine.IsDecoyBarActive ? decoy : null;
@@ -1561,7 +1575,6 @@ public sealed class SleeperBotAI
         if (aliveCts.Count == 0) return;
         float liveElapsed = now - _livePlayStartTime;
 
-        // CT bot initiates !meet <location> once per round before plant
         if (!_bombPlanted && !_ctMeetSentThisRound && !_ctMeetInFlight && now >= _ctNextMeetTry && now >= _engine.MeetCooldownUntil)
         {
             var ctBots = aliveCts.Where(p => p.IsBot).ToList();
@@ -1598,7 +1611,6 @@ public sealed class SleeperBotAI
             }
         }
 
-        // CT bots call !drone post-plant
         if (_bombPlanted && bomb != null && !_ctDroneInFlight && now >= _ctNextDroneTry && now >= _engine.DroneCooldownUntil)
         {
             var droneBots = aliveCts.Where(p => p.IsBot).ToList();
@@ -1636,8 +1648,16 @@ public sealed class SleeperBotAI
             var bp = SleeperEngine.GetPawn(bot);
             if (bp?.AbsOrigin == null) continue;
 
-            // CT bots do not walk to the callout; the recipient bot handles that.
-            // They only opportunistically note any T that turns up near the spot.
+            // Only the CT who called it walks to the spot — the meet is one-on-one.
+            if (!_bombPlanted && _activeMeetPos != null && now < _activeMeetUntil && bot.Slot == _meetSenderSlot)
+            {
+                if (Dist2D(bp.AbsOrigin, _activeMeetPos) > 120f)
+                {
+                    SteerSmartToward(bot, bp, _activeMeetPos, 225f, now, _ctMeetPath, ref _ctMeetNextPathTime);
+                    continue;
+                }
+            }
+
             if (!_bombPlanted && _activeMeetPos != null && now < _activeMeetUntil && Dist2D(bp.AbsOrigin, _activeMeetPos) <= 500f)
             {
                 foreach (var t in aliveTs)
@@ -1933,14 +1953,12 @@ public sealed class SleeperBotAI
             }
             else if (mole != null && bot.Slot == mole.Slot)
             {
-                // Unconditionally prevent the Sleeper bot from firing at CTs (leave C4 unlocked to plant)
                 LockBotFire(bot, 15, skipC4: true);
             }
             else if (!_bombPlanted && _recipientMeetSlot == bot.Slot && _recipientMeetPos != null && Server.CurrentTime < _recipientMeetUntil &&
                      Dist2D(bp.AbsOrigin, _recipientMeetPos) <= 260f &&
                      (_engine.MarkedSuspect == null || _engine.MarkedSuspect.Slot != bot.Slot))
             {
-                // Decoy bot holding fire while responding to a misrouted !meet message
                 LockBotFire(bot, 15, skipC4: true);
             }
         }
@@ -1953,11 +1971,9 @@ public sealed class SleeperBotAI
 
         var mem = GetMemory(ctBot.Slot);
 
-        // Always protect the player we believe is the real Sleeper
         if (mem.BelievedSleeperSlot == tTarget.Slot)
             return true;
 
-        // Protect an unhostile T who showed up to the active !meet spot until cleared as plain hands
         if (!_damagedCtSlots.Contains(tTarget.Slot) &&
             !mem.ClearedPlainSlots.Contains(tTarget.Slot) &&
             _ctMeetArrivedTs.Contains(tTarget.Slot) &&
@@ -2018,7 +2034,7 @@ public sealed class SleeperBotAI
         catch { }
     }
 
-    // ---------- team chat helpers (with global team pacing) ----------
+    // ---------- team chat helpers ----------
 
     private bool CanBotSpeakOnTeam(int team, bool isCommand)
     {
@@ -2170,7 +2186,6 @@ public sealed class SleeperBotAI
         _lastPlayerNode[slot] = nodeIdx;
     }
 
-    // Turns whatever the CT typed into the closest real callout + position.
     internal bool TryAutocorrectMeetLocation(string raw, CCSPlayerController sender, out string canonical, out Vector pos)
     {
         canonical = null;
@@ -2181,7 +2196,6 @@ public sealed class SleeperBotAI
 
         if (MeetAliases.TryGetValue(q, out var alias)) q = alias;
 
-        // 1. Exact callout
         if (_placeCenters.TryGetValue(q, out var exact))
         {
             canonical = FormatCallout(q);
@@ -2189,7 +2203,6 @@ public sealed class SleeperBotAI
             return true;
         }
 
-        // 2. Best fuzzy callout
         string bestKey = null;
         double bestScore = 0.0;
         foreach (var key in _placeCenters.Keys)
@@ -2205,7 +2218,6 @@ public sealed class SleeperBotAI
             return true;
         }
 
-        // 3. Any learned nav node whose place name is close
         for (int i = 0; i < _navPlaces.Count && i < _navNodes.Count; i++)
         {
             if (string.IsNullOrEmpty(_navPlaces[i])) continue;
@@ -2218,7 +2230,6 @@ public sealed class SleeperBotAI
             }
         }
 
-        // 4. Fall back to the sender's own position, keeping the corrected text
         var sp = SleeperEngine.GetPawn(sender)?.AbsOrigin;
         if (sp != null)
         {
