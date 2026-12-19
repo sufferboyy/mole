@@ -1682,28 +1682,38 @@ public sealed class SleeperEngine
         }
     }
 
-    private static void StampItemId(CEconItemView item, CCSPlayerController p)
+private static void StampItemId(CEconItemView item, CCSPlayerController p)
     {
         var id = _nextItemId++;
+        if (id == 0) id = _nextItemId++;
         TrySet(() => item.ItemID = id);
         TrySet(() => item.ItemIDLow = (uint)(id & 0xFFFFFFFF));
         TrySet(() => item.ItemIDHigh = (uint)(id >> 32));
-        TrySet(() => item.AccountID = (uint)p.SteamID);
+
+        uint accountId = p.SteamID != 0 ? (uint)(p.SteamID & 0xFFFFFFFF) : (uint)(1000 + p.Slot);
+        TrySet(() => item.AccountID = accountId);
     }
 
     private const string GloveBodygroup = "first_or_third_person";
 
     private void ApplyRedGloves(CCSPlayerController p, CCSPlayerPawn pawn)
     {
+        if (p == null || !p.IsValid || pawn == null || !pawn.IsValid) return;
+
         var (gloveDefIndex, glovePaintKit) = ResolveRedGloves(_cfg.MoleGloves);
+        int roundGen = _roundGen;
+        int slot = p.Slot;
 
         var item = pawn.EconGloves;
+        if (item == null) return;
+
         item.NetworkedDynamicAttributes.Attributes.RemoveAll();
         item.AttributeList.Attributes.RemoveAll();
 
         item.ItemDefinitionIndex = gloveDefIndex;
         StampItemId(item, p);
         TrySet(() => item.EntityQuality = 3);
+        TrySet(() => item.EntityLevel = 1);
 
         SetAttr(item.NetworkedDynamicAttributes, "set item texture prefab", glovePaintKit);
         SetAttr(item.NetworkedDynamicAttributes, "set item texture seed", 0f);
@@ -1714,23 +1724,47 @@ public sealed class SleeperEngine
 
         TrySet(() => item.Initialized = true);
 
-        _gloveStyledSlots.Add(p.Slot);
+        // Mark CEconItemView fields dirty explicitly so CS2 replicates the new glove definition
+        Dirty(item, "CEconItemView", "m_iItemDefinitionIndex");
+        Dirty(item, "CEconItemView", "m_iEntityQuality");
+        Dirty(item, "CEconItemView", "m_iAccountID");
+        Dirty(item, "CEconItemView", "m_iItemIDLow");
+        Dirty(item, "CEconItemView", "m_iItemIDHigh");
+        Dirty(item, "CEconItemView", "m_bInitialized");
+        Dirty(item, "CEconItemView", "m_NetworkedDynamicAttributes");
+
+        _gloveStyledSlots.Add(slot);
 
         if (_guidelinesBlocked)
             GearLog(p, "gloves need blocked item fields. Set \"FollowCS2ServerGuidelines\": false in addons/counterstrikesharp/configs/core.json and restart.");
         GearLog(p, $"gloves set: def {gloveDefIndex}, paint {glovePaintKit}, paintAttrOk={!_setAttrBroken}");
+
         unchecked { pawn.EconGlovesChanged++; }
         Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
         Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
 
-        pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},0");
-        _host.AddTimer(0.2f, () =>
+        // Re-assert on next server tick so CS2's spawn/equip pass doesn't overwrite EconGloves
+        Server.NextFrame(() =>
         {
-            if (!_roundLive || p == null || !p.IsValid || !Alive(p)) return;
-            if (_mole == null || p.Slot != _mole.Slot) return;
-            var pw = P(p);
+            if (roundGen != _roundGen || !_roundLive) return;
+            var player = Utilities.GetPlayers().FirstOrDefault(x => x != null && x.IsValid && x.Slot == slot);
+            if (player == null || !Alive(player) || _mole == null || player.Slot != _mole.Slot) return;
+
+            var pw = P(player);
             if (pw == null || !pw.IsValid || pw.LifeState != (byte)LifeState_t.LIFE_ALIVE) return;
-            pw.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},1");
+
+            var gl = pw.EconGloves;
+            if (gl != null && gl.ItemDefinitionIndex != gloveDefIndex)
+            {
+                gl.ItemDefinitionIndex = gloveDefIndex;
+                TrySet(() => gl.Initialized = true);
+                Dirty(gl, "CEconItemView", "m_iItemDefinitionIndex");
+                Dirty(gl, "CEconItemView", "m_bInitialized");
+            }
+
+            unchecked { pw.EconGlovesChanged++; }
+            Dirty(pw, "CCSPlayerPawn", "m_EconGloves");
+            Dirty(pw, "CCSPlayerPawn", "m_nEconGlovesChanged");
         });
     }
 
