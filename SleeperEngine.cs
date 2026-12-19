@@ -65,8 +65,10 @@ public sealed class SleeperEngine
     private bool _rolesAssigned;
     private float _droneCooldownUntil;
     private float _meetCooldownUntil;
-    private const float MeetCooldownSeconds = 10f;
+    private const float MeetCooldownSeconds = 120f;
     private const double MeetDecoyLeakChance = 0.20;
+    private int _lastMeetHandledTick = -1;
+    private int _lastMeetHandledSlot = -1;
     private const int MatchMaxRounds = 3;
     private bool _sleeperRevealedThisMatch;
     private string _lastSleeperRealName;
@@ -158,6 +160,9 @@ public sealed class SleeperEngine
         _host.AddCommand("vote", "Vote on the next match's ruleset. !vote standard | !vote infection", CmdVote);
         _host.AddCommand("forcemode", "Force the ruleset (Admin). !forcemode standard | infection", CmdForceMode);
 
+        _host.AddCommandListener("say", OnMeetChatListener, HookMode.Pre);
+        _host.AddCommandListener("say_team", OnMeetChatListener, HookMode.Pre);
+
         VirtualFunctions.CBaseEntity_TakeDamageOldFunc.Hook(OnTakeDamagePre, HookMode.Pre);
     }
 
@@ -165,6 +170,8 @@ public sealed class SleeperEngine
     public void Unload()
     {
         try { VirtualFunctions.CBaseEntity_TakeDamageOldFunc.Unhook(OnTakeDamagePre, HookMode.Pre); } catch { }
+        try { _host.RemoveCommandListener("say", OnMeetChatListener, HookMode.Pre); } catch { }
+        try { _host.RemoveCommandListener("say_team", OnMeetChatListener, HookMode.Pre); } catch { }
         RemoveSuspectGlow();
     }
 
@@ -1731,7 +1738,7 @@ public sealed class SleeperEngine
             "!whoami - Privately tells you your current role (Sleeper, Decoy, Terrorist, or Counter Terrorist).",
             "!jam [T-Side Only] - Blocks CT !meet and !drone commands for 10 seconds on a shared 30-second Terrorist cooldown.",
             "!sus <name> [T-Side Only] - Lets alive Terrorists vote on a player to lift all friendly-fire penalties against them once a majority agrees.",
-            "!meet <location> [CT-Side Only] - Tells the Sleeper where CTs want to meet (20% chance the Decoy accidentally receives it; 10s shared cooldown).",
+            "!meet <location> [CT-Side Only] - Silently tells the Sleeper where CTs want to meet (20% chance the Decoy gets it; 2m shared CT cooldown).",
             "!drone [CT-Side Only] - Reveals the Sleeper's and Decoy's current map callouts without revealing who is who (30s shared CT cooldown).",
             "!vote <standard|infection> - Vote on the next match's ruleset while the end-of-match vote is open.",
             "!forcemode <standard|infection> [Admin] - Forces the ruleset (overrides an open vote)."
@@ -1768,7 +1775,50 @@ public sealed class SleeperEngine
         return string.IsNullOrWhiteSpace(s) ? null : s;
     }
 
+    private HookResult OnMeetChatListener(CCSPlayerController p, CommandInfo info)
+    {
+        try
+        {
+            string raw = info.ArgCount > 1 ? info.GetArg(1) : info.ArgString;
+            if (string.IsNullOrWhiteSpace(raw)) return HookResult.Continue;
+
+            string trimmed = raw.Trim().Trim('"', '\'').Trim();
+            bool isMeet = trimmed.Equals("!meet", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("/meet", StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith("!meet ", StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith("/meet ", StringComparison.OrdinalIgnoreCase);
+
+            if (!isMeet) return HookResult.Continue;
+
+            string arg = trimmed.Length > 5 ? trimmed.Substring(5).Trim() : "";
+            if (p != null && p.IsValid)
+            {
+                _lastMeetHandledTick = Server.TickCount;
+                _lastMeetHandledSlot = p.Slot;
+                HandleMeetCommand(p, arg);
+            }
+
+            // Suppress the chat message so nobody sees "Player: !meet ..."
+            return HookResult.Handled;
+        }
+        catch
+        {
+            return HookResult.Continue;
+        }
+    }
+
     private void CmdMeet(CCSPlayerController p, CommandInfo info)
+    {
+        if (p == null || !p.IsValid) return;
+
+        // Skip duplicate firing when already handled by the silent say/say_team listener
+        if (_lastMeetHandledTick == Server.TickCount && _lastMeetHandledSlot == p.Slot)
+            return;
+
+        HandleMeetCommand(p, info.ArgCount > 1 ? info.ArgString : null);
+    }
+
+    private void HandleMeetCommand(CCSPlayerController p, string rawLocation)
     {
         if (p == null || !p.IsValid || p.TeamNum != 3) return;
 
@@ -1786,14 +1836,18 @@ public sealed class SleeperEngine
             return;
         }
 
-        var location = CleanMeetLocation(info.ArgCount > 1 ? info.ArgString : null);
-        if (location == null)
+        var cleaned = CleanMeetLocation(rawLocation);
+        if (cleaned == null)
         {
             p.PrintToChat($" {Green}[Game]{Default} Usage: !meet <location> (e.g. long doors, mid, b site)");
             return;
         }
 
-        ExecuteMeetInternal(p, location, out bool jammed);
+        string corrected = cleaned;
+        if (_bots != null)
+            corrected = _bots.AutoCorrectCallout(cleaned);
+
+        ExecuteMeetInternal(p, corrected, out bool jammed);
         if (jammed)
             p.PrintToChat($" {Red}[Game]{Default} Signal jammed.");
     }
@@ -1813,7 +1867,8 @@ public sealed class SleeperEngine
             return true;
         }
 
-        ExecuteMeetInternal(bot, clean, out jammed);
+        string corrected = _bots != null ? _bots.AutoCorrectCallout(clean) : clean;
+        ExecuteMeetInternal(bot, corrected, out jammed);
         return true;
     }
 
@@ -1831,13 +1886,9 @@ public sealed class SleeperEngine
 
         jammed = false;
 
-        foreach (var ct in Utilities.GetPlayers().Where(x => x != null && x.IsValid && x.TeamNum == 3 && !x.IsBot))
-        {
-            if (ct.Slot == sender.Slot)
-                ct.PrintToChat($" {Green}[Game]{Default} Sent: meet at {Yellow}{location}{Default}.");
-            else
-                ct.PrintToChat($" {Green}[Game]{Default} {Yellow}{sender.PlayerName}{Default} sent meet location: {Yellow}{location}{Default}.");
-        }
+        // Confirm privately to the sender only (CTs do not respond to !meet)
+        if (!sender.IsBot)
+            sender.PrintToChat($" {Green}[Game]{Default} Sent silently: meet at {Yellow}{location}{Default}. (2m CT cooldown started)");
 
         bool moleAlive = _mole != null && _mole.IsValid && Alive(_mole) && _mole.TeamNum == 2;
         bool decoyAlive = _decoy != null && _decoy.IsValid && Alive(_decoy) && _decoy.TeamNum == 2;
