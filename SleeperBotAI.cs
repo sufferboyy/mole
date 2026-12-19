@@ -29,6 +29,13 @@ public sealed class SleeperBotAI
     private Vector _carrierSpawnPos;
     private float _carrierHoverCheckTime;
 
+    // Lightweight walkable nav graph learned from player/bot movement (persists per map)
+    private string _navMapName = "";
+    private readonly List<Vector> _navNodes = new();
+    private readonly List<List<int>> _navAdj = new();
+    private readonly Dictionary<int, int> _lastPlayerNode = new();
+    private float _nextNavSampleTime;
+
     // Bomb & combat tracking
     private bool _bombPlanted;
     private float _bombPlantedTime;
@@ -69,14 +76,13 @@ public sealed class SleeperBotAI
     private SleeperPlan _sleeperPlan = SleeperPlan.BlendUntilPlant;
     private float _sleeperPlantDelay;
     private float _sleeperNextDefuseTry;
-    private float _sleeperRetreatUntil;
-    private Vector _sleeperRetreatFrom;
     private float _sleeperScanYawBase;
     private bool _sleeperScanInit;
     private float _sleeperCarriedBombSince = -1f;
     private float _sleeperStealHoverSince = -1f;
     private float _sleeperStealReadyAt;
-    private readonly Dictionary<int, float> _sleeperSelfDefenseUntil = new();
+    private readonly List<Vector> _sleeperPath = new();
+    private float _sleeperNextPathTime;
 
     // Decoy round plan
     private int _decoyMaxAttempts = 1;
@@ -106,7 +112,7 @@ public sealed class SleeperBotAI
     private float _ctTakeoverBreakOffUntil;
     private float _lastDroneReadoutForT = -1f;
 
-    // Stuck-detection per bot slot (yields cleanly to CS2 native navmesh AI on collision)
+    // Stuck-detection per bot slot
     private readonly Dictionary<int, StuckState> _stuck = new();
 
     private sealed class BotPersonality
@@ -153,6 +159,9 @@ public sealed class SleeperBotAI
         public Vector LastPos;
         public float LastCheckTime;
         public float YieldUntil;
+        public float SlideUntil;
+        public int SlideStep;
+        public int StuckCount;
     }
 
     public SleeperBotAI(BasePlugin host, SleeperEngine engine, SleeperConfig cfg)
@@ -175,6 +184,17 @@ public sealed class SleeperBotAI
         _pendingCtIntel = false;
         _sleeperEliminated = false;
 
+        string map = "";
+        try { map = Server.MapName ?? ""; } catch { }
+        if (!string.Equals(map, _navMapName, StringComparison.OrdinalIgnoreCase))
+        {
+            _navMapName = map;
+            _navNodes.Clear();
+            _navAdj.Clear();
+        }
+        _lastPlayerNode.Clear();
+        _nextNavSampleTime = 0f;
+
         _nextCacheTime = 0f;
         _nextCombatTime = 0f;
         _cachedCarrierSlot = -1;
@@ -196,7 +216,6 @@ public sealed class SleeperBotAI
         _damagedCtSlots.Clear();
         _pendingBotKills.Clear();
         _stuck.Clear();
-        _sleeperSelfDefenseUntil.Clear();
 
         _lastTChatAt = -99f;
         _lastCtChatAt = -99f;
@@ -216,14 +235,14 @@ public sealed class SleeperBotAI
         _lastMarkedSuspectSlot = -1;
 
         _sleeperPlan = Random.Shared.Next(2) == 0 ? SleeperPlan.BlendUntilPlant : SleeperPlan.StealAndPlant;
-        _sleeperPlantDelay = 4.0f + (float)Random.Shared.NextDouble() * 7.0f;
+        _sleeperPlantDelay = 1.5f + (float)Random.Shared.NextDouble() * 2.0f;
         _sleeperNextDefuseTry = 0f;
-        _sleeperRetreatUntil = 0f;
-        _sleeperRetreatFrom = null;
         _sleeperScanInit = false;
         _sleeperCarriedBombSince = -1f;
         _sleeperStealHoverSince = -1f;
         _sleeperStealReadyAt = float.MaxValue;
+        _sleeperPath.Clear();
+        _sleeperNextPathTime = 0f;
 
         _decoyMaxAttempts = Random.Shared.Next(2) == 0 ? 1 : 2;
         _decoyAttemptsUsed = 0;
@@ -271,6 +290,7 @@ public sealed class SleeperBotAI
     {
         _roundGen++;
         _freezeActive = true;
+        _sleeperPath.Clear();
         ReleaseAllBotUse();
         CancelCtTakeoverDefuse();
     }
@@ -282,7 +302,7 @@ public sealed class SleeperBotAI
         _stuck.Remove(slot);
         _pendingBotKills.Remove(slot);
         _damagedCtSlots.Remove(slot);
-        _sleeperSelfDefenseUntil.Remove(slot);
+        _lastPlayerNode.Remove(slot);
         if (_ctTakeoverDefuserSlot == slot) CancelCtTakeoverDefuse();
     }
 
@@ -303,7 +323,7 @@ public sealed class SleeperBotAI
         if (mole != null && mole.IsBot)
         {
             var mp = GetPersonality(mole);
-            _sleeperPlantDelay = 4.0f + mp.Caution * 5.0f + (float)Random.Shared.NextDouble() * 3.0f;
+            _sleeperPlantDelay = 1.5f + mp.Caution * 2.0f;
             _engine.LogDebug($"Bot Sleeper {mole.PlayerName} plan={_sleeperPlan}");
         }
 
@@ -333,11 +353,12 @@ public sealed class SleeperBotAI
     public void OnMoleInfected(CCSPlayerController newMole)
     {
         _sleeperEliminated = false;
+        _sleeperPath.Clear();
+        _sleeperNextPathTime = 0f;
         if (newMole == null || !newMole.IsValid || !newMole.IsBot) return;
         _sleeperPlan = SleeperPlan.BlendUntilPlant;
-        _sleeperPlantDelay = 3.0f + (float)Random.Shared.NextDouble() * 4.5f;
-        _sleeperNextDefuseTry = Server.CurrentTime + 2.5f;
-        _sleeperRetreatUntil = 0f;
+        _sleeperPlantDelay = 1.5f + (float)Random.Shared.NextDouble() * 2.0f;
+        _sleeperNextDefuseTry = _bombPlanted ? Server.CurrentTime + _sleeperPlantDelay : 0f;
         _sleeperScanInit = false;
         _engine.LogDebug($"Bot {newMole.PlayerName} inherited Sleeper role via Infected mode.");
     }
@@ -366,6 +387,9 @@ public sealed class SleeperBotAI
 
         var mp = SleeperEngine.GetPawn(mole);
         if (mp?.AbsOrigin == null) return;
+
+        if (mole.IsBot)
+            LockBotFire(mole, 20, skipC4: true);
 
         var players = GetValidPlayers();
 
@@ -453,6 +477,8 @@ public sealed class SleeperBotAI
 
         var now = Server.CurrentTime;
         _sleeperNextDefuseTry = now + _sleeperPlantDelay;
+        _sleeperPath.Clear();
+        _sleeperNextPathTime = 0f;
         _decoyNextTry = now + 5.0f + (float)Random.Shared.NextDouble() * 7.0f;
         _ctNextDroneTry = now + 5.5f + (float)Random.Shared.NextDouble() * 10.5f;
     }
@@ -651,7 +677,6 @@ public sealed class SleeperBotAI
 
     public bool OnPlayerHurtCheckProtection(CCSPlayerController attacker, CCSPlayerController victim, int dmgHealth, int dmgArmor)
     {
-        var now = Server.CurrentTime;
         var mole = _engine.Mole;
 
         if (attacker.TeamNum == 2 && victim.TeamNum == 3)
@@ -670,25 +695,12 @@ public sealed class SleeperBotAI
                 }
             }
 
-            if (attacker.IsBot && mole != null && attacker.Slot == mole.Slot && !IsSleeperSelfDefenseAllowed(attacker, victim.Slot))
+            // Sleeper bot must never harm CTs under any circumstance
+            if (attacker.IsBot && mole != null && attacker.Slot == mole.Slot)
             {
                 RefundDamage(victim, dmgHealth, dmgArmor);
-                LockBotFire(attacker, 40);
+                LockBotFire(attacker, 40, skipC4: true);
                 return true;
-            }
-        }
-
-        if (mole != null && victim.Slot == mole.Slot && mole.IsBot)
-        {
-            if (attacker.TeamNum == 3)
-                _sleeperSelfDefenseUntil[attacker.Slot] = now + 5.0f;
-
-            if (_engine.IsMoleDefusing)
-            {
-                _holdingUseSlots.Remove(mole.Slot);
-                _sleeperRetreatUntil = now + 3.0f + (float)Random.Shared.NextDouble() * 3.5f;
-                _sleeperRetreatFrom = SleeperEngine.GetPawn(attacker)?.AbsOrigin;
-                _sleeperNextDefuseTry = _sleeperRetreatUntil + 1.5f;
             }
         }
 
@@ -700,7 +712,7 @@ public sealed class SleeperBotAI
             if (timeLeft > needed)
             {
                 CancelCtTakeoverDefuse();
-                _ctTakeoverBreakOffUntil = now + 2.5f + (float)Random.Shared.NextDouble() * 2.0f;
+                _ctTakeoverBreakOffUntil = Server.CurrentTime + 2.5f + (float)Random.Shared.NextDouble() * 2.0f;
             }
         }
 
@@ -732,6 +744,12 @@ public sealed class SleeperBotAI
             OnBombPlanted();
 
         var players = GetValidPlayers();
+
+        if (now >= _nextNavSampleTime)
+        {
+            _nextNavSampleTime = now + 0.35f;
+            UpdateNavGraph(players);
+        }
 
         if (now >= _nextCacheTime)
         {
@@ -780,20 +798,14 @@ public sealed class SleeperBotAI
         var pawn = SleeperEngine.GetPawn(bot);
         if (pawn?.AbsOrigin == null) return;
 
+        // Already actively defusing — stay locked on bomb and sweep watch toward Ts
         if (_engine.IsMoleDefusing && bomb != null && _holdingUseSlots.Contains(bot.Slot))
         {
-            ScanEntrancesWhileDefusing(bot, pawn, bomb.AbsOrigin, players, now);
+            ScanEntrancesWhileDefusing(bot, pawn, bomb.AbsOrigin!, players, now);
             return;
         }
 
-        if (now < _sleeperRetreatUntil && _sleeperRetreatFrom != null)
-        {
-            _holdingUseSlots.Remove(bot.Slot);
-            SteerAwayFrom(bot, pawn, _sleeperRetreatFrom, 215f, now);
-            return;
-        }
-
-        if (!_bombPlanted || bomb == null)
+        if (!_bombPlanted || bomb?.AbsOrigin == null)
         {
             _holdingUseSlots.Remove(bot.Slot);
 
@@ -804,7 +816,7 @@ public sealed class SleeperBotAI
                 return;
             }
 
-            // Randomized StealAndPlant plan: only nudge toward carrier when ALREADY close (no wall-humping!)
+            // Randomized StealAndPlant plan
             if (_sleeperPlan == SleeperPlan.StealAndPlant && _cachedCarrierSlot >= 0 && _cachedCarrierSlot != bot.Slot && now >= _sleeperStealReadyAt)
             {
                 var carrier = players.FirstOrDefault(p => p.Slot == _cachedCarrierSlot && SleeperEngine.IsAlive(p));
@@ -828,51 +840,70 @@ public sealed class SleeperBotAI
                     else
                     {
                         _sleeperStealHoverSince = -1f;
-                        // Only steer short-range when carrier is on the same floor and nearby
-                        if (dist > 75f && dist <= 220f && dz <= 50f)
-                            SteerToward(bot, pawn, cp.AbsOrigin, 215f, now);
+                        if (dist > 75f && dist <= 550f && dz <= 80f)
+                            SteerSmartToward(bot, pawn, cp.AbsOrigin, 215f, now, _sleeperPath, ref _sleeperNextPathTime);
                     }
+                    return;
+                }
+            }
+
+            // Pre-plant: don't chase or lock onto CTs; stay blended near bomb carrier/team if a CT walks into view
+            bool ctInFront = players.Any(p =>
+                p.TeamNum == 3 && SleeperEngine.IsAlive(p) &&
+                SleeperEngine.GetPawn(p)?.AbsOrigin is Vector ctPos &&
+                Dist2D(pawn.AbsOrigin, ctPos) <= 1200f &&
+                MathF.Abs(pawn.AbsOrigin.Z - ctPos.Z) <= 180f &&
+                MathF.Abs(NormalizeYaw(YawTo(pawn.AbsOrigin, ctPos) - GetYaw(pawn))) <= 40f);
+
+            if (ctInFront)
+            {
+                var anchor = players.FirstOrDefault(p => p.Slot == _cachedCarrierSlot && p.Slot != bot.Slot && SleeperEngine.IsAlive(p))
+                             ?? players.Where(p => p.TeamNum == 2 && p.Slot != bot.Slot && SleeperEngine.IsAlive(p))
+                                       .OrderBy(p =>
+                                       {
+                                           var o = SleeperEngine.GetPawn(p)?.AbsOrigin;
+                                           return o != null ? Dist2D(pawn.AbsOrigin, o) : float.MaxValue;
+                                       })
+                                       .FirstOrDefault();
+
+                var ap = anchor != null ? SleeperEngine.GetPawn(anchor) : null;
+                if (ap?.AbsOrigin != null)
+                {
+                    float dAnchor = Dist2D(pawn.AbsOrigin, ap.AbsOrigin);
+                    if (dAnchor > 180f)
+                        SteerSmartToward(bot, pawn, ap.AbsOrigin, 215f, now, _sleeperPath, ref _sleeperNextPathTime);
+                    else
+                        ZeroOrKeepVelocityWithYaw(pawn, YawTo(pawn.AbsOrigin, ap.AbsOrigin));
                 }
             }
             return;
         }
 
-        if (now < _sleeperNextDefuseTry)
-        {
-            _holdingUseSlots.Remove(bot.Slot);
-            return;
-        }
-
-        var pers = GetPersonality(bot);
+        // Bomb IS planted: match SleeperEngine's 3D radius check so the bot always walks fully inside range
+        var bombPos = bomb.AbsOrigin;
+        float dist3D = Dist3D(pawn.AbsOrigin, bombPos);
+        float enterRadius = MathF.Max(45f, _cfg.Radius - 10f);
         float timeLeft = GetBombTimeLeft(bomb);
-        bool desperate = timeLeft <= (_cfg.DefuseTime + 5.5f + pers.Caution * 4.0f);
-        float safeCtRadius = 360f + pers.Caution * 200f;
 
-        bool ctTooClose = players.Any(p =>
-            p.TeamNum == 3 && SleeperEngine.IsAlive(p) &&
-            SleeperEngine.GetPawn(p)?.AbsOrigin is Vector ctPos &&
-            Dist2D(ctPos, bomb.AbsOrigin!) <= safeCtRadius);
-
-        if (ctTooClose && !desperate)
+        if (dist3D <= enterRadius)
         {
-            _holdingUseSlots.Remove(bot.Slot);
-            return;
-        }
-
-        float distToBomb = Dist2D(pawn.AbsOrigin, bomb.AbsOrigin!);
-        float dzBomb = MathF.Abs(pawn.AbsOrigin.Z - bomb.AbsOrigin!.Z);
-        if (distToBomb <= MathF.Max(45f, _cfg.Radius - 12f) && dzBomb <= 65f)
-        {
-            _sleeperScanInit = false;
-            _holdingUseSlots.Add(bot.Slot);
-            ScanEntrancesWhileDefusing(bot, pawn, bomb.AbsOrigin!, players, now);
+            bool urgent = timeLeft <= (_cfg.DefuseTime + 12.0f);
+            if (now >= _sleeperNextDefuseTry || urgent)
+            {
+                _sleeperScanInit = false;
+                _holdingUseSlots.Add(bot.Slot);
+                ScanEntrancesWhileDefusing(bot, pawn, bombPos, players, now);
+            }
+            else
+            {
+                _holdingUseSlots.Remove(bot.Slot);
+                ZeroHorizontalVelocity(pawn, YawTo(pawn.AbsOrigin, bombPos));
+            }
         }
         else
         {
             _holdingUseSlots.Remove(bot.Slot);
-            // Only take over velocity for the final close approach; let CS2 navmesh route through corridors
-            if (distToBomb <= 210f && dzBomb <= 55f)
-                SteerToward(bot, pawn, bomb.AbsOrigin!, 210f, now);
+            SteerSmartToward(bot, pawn, bombPos, 225f, now, _sleeperPath, ref _sleeperNextPathTime);
         }
     }
 
@@ -881,14 +912,15 @@ public sealed class SleeperBotAI
         if (!_sleeperScanInit)
         {
             _sleeperScanInit = true;
-            var threat = players
-                .Where(p => p.TeamNum == 3 && SleeperEngine.IsAlive(p))
+            // Watch toward the nearest Terrorist (not CTs)
+            var watchTarget = players
+                .Where(p => p.TeamNum == 2 && p.Slot != bot.Slot && SleeperEngine.IsAlive(p))
                 .Select(p => SleeperEngine.GetPawn(p)?.AbsOrigin)
                 .Where(o => o != null)
                 .OrderBy(o => Dist2D(pawn.AbsOrigin!, o!))
                 .FirstOrDefault();
 
-            _sleeperScanYawBase = threat != null ? YawTo(pawn.AbsOrigin!, threat) : GetYaw(pawn);
+            _sleeperScanYawBase = watchTarget != null ? YawTo(pawn.AbsOrigin!, watchTarget) : YawTo(pawn.AbsOrigin!, bombPos);
         }
 
         float sweep = MathF.Sin(now * 1.4f) * 48f;
@@ -994,7 +1026,6 @@ public sealed class SleeperBotAI
         {
             _holdingUseSlots.Remove(bot.Slot);
             _decoyCurrentlyHolding = false;
-            // Final close approach only; let native navmesh route around walls
             if (distToBomb <= 210f && dzBomb <= 55f)
                 SteerToward(bot, pawn, bomb.AbsOrigin!, 210f, now);
         }
@@ -1089,7 +1120,6 @@ public sealed class SleeperBotAI
             var pawn = SleeperEngine.GetPawn(bot);
             if (pawn?.AbsOrigin == null) continue;
 
-            // Short-range hunt steering only (avoid getting stuck on walls across the map)
             if (marked != null && marked.Slot != bot.Slot && SleeperEngine.IsAlive(marked) && !isSleeper)
             {
                 var mp = SleeperEngine.GetPawn(marked);
@@ -1681,7 +1711,6 @@ public sealed class SleeperBotAI
         else
         {
             if (_ctTakeoverBarActive) CancelCtTakeoverDefuse();
-            // Short-range final approach only; CS2 navmesh handles walls and doorways
             if (dist <= 210f && dz <= 55f)
                 SteerToward(chosen, pawn, bombPos, 215f, now);
         }
@@ -1853,20 +1882,8 @@ public sealed class SleeperBotAI
             }
             else if (mole != null && bot.Slot == mole.Slot)
             {
-                foreach (var ct in players.Where(p => p.TeamNum == 3 && SleeperEngine.IsAlive(p)))
-                {
-                    var cp = SleeperEngine.GetPawn(ct);
-                    if (cp?.AbsOrigin == null) continue;
-                    float dist = Dist2D(bp.AbsOrigin, cp.AbsOrigin);
-                    if (dist > 1200f || MathF.Abs(bp.AbsOrigin.Z - cp.AbsOrigin.Z) > 180f) continue;
-
-                    float diff = MathF.Abs(NormalizeYaw(YawTo(bp.AbsOrigin, cp.AbsOrigin) - GetYaw(bp)));
-                    if (diff <= 24f && !IsSleeperSelfDefenseAllowed(bot, ct.Slot))
-                    {
-                        LockBotFire(bot, 10);
-                        break;
-                    }
-                }
+                // Unconditionally prevent the Sleeper bot from firing at CTs (leave C4 unlocked to plant)
+                LockBotFire(bot, 15, skipC4: true);
             }
         }
     }
@@ -1883,19 +1900,14 @@ public sealed class SleeperBotAI
         return false;
     }
 
-    private bool IsSleeperSelfDefenseAllowed(CCSPlayerController sleeperBot, int ctSlot)
-    {
-        if (_sleeperSelfDefenseUntil.TryGetValue(ctSlot, out float until) && Server.CurrentTime < until)
-            return true;
-        var sp = SleeperEngine.GetPawn(sleeperBot);
-        return sp != null && sp.Health < 45;
-    }
-
-    private static void LockBotFire(CCSPlayerController bot, int ticks)
+    private static void LockBotFire(CCSPlayerController bot, int ticks, bool skipC4 = false)
     {
         var pawn = SleeperEngine.GetPawn(bot);
         var weapon = pawn?.WeaponServices?.ActiveWeapon?.Value;
         if (weapon == null || !weapon.IsValid) return;
+        if (skipC4 && string.Equals(weapon.DesignerName, "weapon_c4", StringComparison.OrdinalIgnoreCase))
+            return;
+
         try
         {
             int targetTick = Server.TickCount + ticks;
@@ -1996,7 +2008,197 @@ public sealed class SleeperBotAI
         });
     }
 
-    // ---------- steering & geometry (yields cleanly to CS2 navmesh on wall contact) ----------
+    // ---------- learned nav graph & steering ----------
+
+    private void UpdateNavGraph(List<CCSPlayerController> players)
+    {
+        foreach (var p in players)
+        {
+            if (!SleeperEngine.IsAlive(p)) continue;
+            var pos = SleeperEngine.GetPawn(p)?.AbsOrigin;
+            if (pos != null) RecordNavNode(p.Slot, pos);
+        }
+    }
+
+    private void RecordNavNode(int slot, Vector pos)
+    {
+        int nodeIdx = -1;
+        float bestDist = 85f;
+
+        for (int i = 0; i < _navNodes.Count; i++)
+        {
+            var n = _navNodes[i];
+            float d = Dist2D(pos, n);
+            if (d < bestDist && MathF.Abs(pos.Z - n.Z) <= 45f)
+            {
+                bestDist = d;
+                nodeIdx = i;
+            }
+        }
+
+        if (nodeIdx < 0)
+        {
+            if (_navNodes.Count < 600)
+            {
+                nodeIdx = _navNodes.Count;
+                _navNodes.Add(new Vector(pos.X, pos.Y, pos.Z));
+                _navAdj.Add(new List<int>());
+            }
+            else
+            {
+                float fallbackBest = 140f;
+                for (int i = 0; i < _navNodes.Count; i++)
+                {
+                    var n = _navNodes[i];
+                    float d = Dist2D(pos, n);
+                    if (d < fallbackBest && MathF.Abs(pos.Z - n.Z) <= 70f)
+                    {
+                        fallbackBest = d;
+                        nodeIdx = i;
+                    }
+                }
+            }
+        }
+
+        if (nodeIdx < 0) return;
+
+        if (_lastPlayerNode.TryGetValue(slot, out int prev) && prev >= 0 && prev != nodeIdx && prev < _navNodes.Count)
+        {
+            if (Dist2D(_navNodes[prev], _navNodes[nodeIdx]) <= 260f && MathF.Abs(_navNodes[prev].Z - _navNodes[nodeIdx].Z) <= 95f)
+            {
+                if (!_navAdj[prev].Contains(nodeIdx)) _navAdj[prev].Add(nodeIdx);
+                if (!_navAdj[nodeIdx].Contains(prev)) _navAdj[nodeIdx].Add(prev);
+            }
+        }
+
+        _lastPlayerNode[slot] = nodeIdx;
+    }
+
+    private List<Vector> FindNavPath(Vector start, Vector goal)
+    {
+        int startIdx = FindClosestNavNode(start, 550f, 120f);
+        int goalIdx = FindClosestNavNode(goal, 400f, 120f);
+
+        if (startIdx < 0 || goalIdx < 0 || startIdx == goalIdx)
+            return new List<Vector> { new Vector(goal.X, goal.Y, goal.Z) };
+
+        var queue = new Queue<int>();
+        var cameFrom = new Dictionary<int, int>();
+        queue.Enqueue(startIdx);
+        cameFrom[startIdx] = -1;
+        bool found = false;
+
+        while (queue.Count > 0)
+        {
+            int cur = queue.Dequeue();
+            if (cur == goalIdx) { found = true; break; }
+            foreach (var next in _navAdj[cur])
+            {
+                if (!cameFrom.ContainsKey(next))
+                {
+                    cameFrom[next] = cur;
+                    queue.Enqueue(next);
+                }
+            }
+        }
+
+        if (!found)
+            return new List<Vector> { new Vector(goal.X, goal.Y, goal.Z) };
+
+        var path = new List<Vector>();
+        for (int c = goalIdx; c != -1; c = cameFrom[c])
+            path.Add(_navNodes[c]);
+        path.Reverse();
+        path.Add(new Vector(goal.X, goal.Y, goal.Z));
+        return path;
+    }
+
+    private int FindClosestNavNode(Vector pos, float maxDist2D, float maxDz)
+    {
+        int bestIdx = -1;
+        float bestDist3D = float.MaxValue;
+        for (int i = 0; i < _navNodes.Count; i++)
+        {
+            var n = _navNodes[i];
+            if (Dist2D(pos, n) > maxDist2D || MathF.Abs(pos.Z - n.Z) > maxDz) continue;
+            float d3 = Dist3D(pos, n);
+            if (d3 < bestDist3D)
+            {
+                bestDist3D = d3;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    private void SteerSmartToward(CCSPlayerController bot, CCSPlayerPawn pawn, Vector goal, float speed, float now, List<Vector> path, ref float nextPathTime)
+    {
+        if (pawn?.AbsOrigin == null || goal == null) return;
+
+        if (path.Count == 0 || now >= nextPathTime || Dist2D(path[^1], goal) > 120f)
+        {
+            var newPath = FindNavPath(pawn.AbsOrigin, goal);
+            path.Clear();
+            path.AddRange(newPath);
+            nextPathTime = now + 1.2f;
+        }
+
+        while (path.Count > 1 && Dist2D(pawn.AbsOrigin, path[0]) <= 75f && MathF.Abs(pawn.AbsOrigin.Z - path[0].Z) <= 65f)
+            path.RemoveAt(0);
+
+        var targetWp = path.Count > 0 ? path[0] : goal;
+        bool repath = false;
+        SteerTowardWithSlide(bot, pawn, targetWp, speed, now, () => repath = true);
+        if (repath) nextPathTime = 0f;
+    }
+
+    private void SteerTowardWithSlide(CCSPlayerController bot, CCSPlayerPawn pawn, Vector goal, float speed, float now, Action onRepeatedStuck)
+    {
+        if (pawn?.AbsOrigin == null || goal == null) return;
+
+        if (!_stuck.TryGetValue(bot.Slot, out var st))
+        {
+            st = new StuckState
+            {
+                LastPos = new Vector(pawn.AbsOrigin.X, pawn.AbsOrigin.Y, pawn.AbsOrigin.Z),
+                LastCheckTime = now
+            };
+            _stuck[bot.Slot] = st;
+        }
+
+        if (now - st.LastCheckTime >= 0.35f)
+        {
+            float moved = Dist2D(pawn.AbsOrigin, st.LastPos);
+            st.LastPos = new Vector(pawn.AbsOrigin.X, pawn.AbsOrigin.Y, pawn.AbsOrigin.Z);
+            st.LastCheckTime = now;
+
+            if (moved < 16f)
+            {
+                st.SlideStep = (st.SlideStep + 1) % 6;
+                st.SlideUntil = now + 0.65f;
+                st.StuckCount++;
+                if (st.StuckCount >= 3)
+                {
+                    st.StuckCount = 0;
+                    onRepeatedStuck?.Invoke();
+                }
+            }
+            else if (now >= st.SlideUntil)
+            {
+                st.StuckCount = 0;
+            }
+        }
+
+        float baseYaw = YawTo(pawn.AbsOrigin, goal);
+        float moveYaw = baseYaw;
+        if (now < st.SlideUntil)
+        {
+            float[] offsets = { 55f, -55f, 95f, -95f, 135f, -135f };
+            moveYaw = NormalizeYaw(baseYaw + offsets[st.SlideStep % offsets.Length]);
+        }
+
+        ApplyVelocityYaw(pawn, moveYaw, baseYaw, speed);
+    }
 
     private void SteerToward(CCSPlayerController bot, CCSPlayerPawn pawn, Vector goal, float speed, float now)
     {
@@ -2012,7 +2214,6 @@ public sealed class SleeperBotAI
             _stuck[bot.Slot] = st;
         }
 
-        // Currently yielding to CS2 native navmesh AI so the bot navigates around the wall
         if (now < st.YieldUntil)
             return;
 
@@ -2190,6 +2391,14 @@ public sealed class SleeperBotAI
         float dx = a.X - b.X;
         float dy = a.Y - b.Y;
         return MathF.Sqrt(dx * dx + dy * dy);
+    }
+
+    private static float Dist3D(Vector a, Vector b)
+    {
+        float dx = a.X - b.X;
+        float dy = a.Y - b.Y;
+        float dz = a.Z - b.Z;
+        return MathF.Sqrt(dx * dx + dy * dy + dz * dz);
     }
 
     private static float YawTo(Vector from, Vector to) =>
