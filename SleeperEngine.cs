@@ -58,9 +58,6 @@ public sealed class SleeperEngine
     private readonly Dictionary<int, int> _suspectVotes = new();
     private CCSPlayerController _markedSuspect;
 
-    // Track players who received Sleeper gloves so we cleanly restore their hands next round
-    private readonly HashSet<int> _gloveStyledSlots = new();
-
     public SleeperMode Mode => _mode;
     public SleeperMode? PendingMode => _pendingMode;
 
@@ -116,7 +113,6 @@ public sealed class SleeperEngine
         _host.RegisterEventHandler<EventBombExploded>(OnBombExploded);
         _host.RegisterEventHandler<EventPlayerHurt>(OnPlayerHurt);
         _host.RegisterEventHandler<EventPlayerDeath>(OnPlayerDeath);
-        _host.RegisterEventHandler<EventPlayerSpawn>(OnPlayerSpawn);
         _host.RegisterEventHandler<EventRoundEnd>(OnRoundEnd);
         _host.RegisterEventHandler<EventPlayerDisconnect>(OnDisconnect);
         _host.RegisterEventHandler<EventCsWinPanelRound>(OnWinPanel, HookMode.Pre);
@@ -227,9 +223,6 @@ public sealed class SleeperEngine
         _markedSuspect = null;
         _infections = 0; _assignTries = 0; _roundLive = true;
 
-        // Restore hands/gloves for anyone who wore Sleeper gloves in a previous round
-        ResetAllStyledGloves();
-
         _bots?.OnRoundStart(rules?.WarmupPeriod ?? false);
 
         // Give C4 fairly across all alive Ts (bots included) right after round start spawns settle
@@ -306,7 +299,7 @@ public sealed class SleeperEngine
                 var t = Utilities.GetPlayers().FirstOrDefault(p => p != null && p.IsValid && p.Slot == targetSlot && p.TeamNum == 2 && Alive(p));
                 if (t != null) t.GiveNamedItem("weapon_c4");
             });
-            Log($"Bomb fairly assigned on spawn to {target.PlayerName} (bot={target.IsBot})");
+            Log("Bomb fairly assigned on spawn");
         }
         catch (Exception ex)
         {
@@ -352,7 +345,6 @@ public sealed class SleeperEngine
         }
 
         _lastMoleId = _mole.SteamID;
-        Gear(_mole);
 
         if (!_mole.IsBot)
         {
@@ -438,7 +430,7 @@ public sealed class SleeperEngine
             });
             if (!sleeper.IsBot)
                 sleeper.PrintToChat($" {Green}[Game]{Default} You lifted the bomb off {Yellow}{carrier.PlayerName}{Default}'s back.");
-            Log($"Sleeper {sleeper.PlayerName} stole C4 from {carrier.PlayerName}");
+            Log("C4 stolen from carrier");
             _bots?.OnBombStolen(carrier, sleeper, pos);
             return true;
         }
@@ -940,7 +932,7 @@ public sealed class SleeperEngine
     private HookResult OnRoundMvp(EventRoundMvp e, GameEventInfo info)
     {
         if (!_moleWonRound) return HookResult.Continue;
-        Log($"round_mvp hook fired; stock MVP = {e.Userid?.PlayerName}; mole = {_mole?.PlayerName}");
+        Log("round_mvp hook fired");
         if (_mole == null || !_mole.IsValid) return HookResult.Continue;
 
         e.Musickitid = DefaultMusicKit;
@@ -1136,7 +1128,6 @@ public sealed class SleeperEngine
                     if (!_roundLive || !Alive(killer) || killer.TeamNum != 2) return;
                     _mole = killer;
                     _infections++;
-                    Gear(killer);
                     _bots?.OnMoleInfected(killer);
                     if (!killer.IsBot)
                         killer.PrintToChat($" {Red}[INFECTED]{Default} The role is yours now. You are the sleeper.");
@@ -1149,25 +1140,6 @@ public sealed class SleeperEngine
         _bots?.OnSleeperDown();
         Server.PrintToChatAll($" {Green}[Game]{Default} The sleeper is down. " +
                               $"{LightBlue}CTs must defuse themselves.");
-        return HookResult.Continue;
-    }
-
-    private HookResult OnPlayerSpawn(EventPlayerSpawn e, GameEventInfo info)
-    {
-        var p = e.Userid;
-        if (p == null) return HookResult.Continue;
-        _host.AddTimer(0.25f, () =>
-        {
-            if (p == null || !p.IsValid || !Alive(p)) return;
-            if (_mole != null && p.Slot == _mole.Slot)
-            {
-                Gear(p);
-            }
-            else if (_gloveStyledSlots.Contains(p.Slot))
-            {
-                ResetGloves(p);
-            }
-        });
         return HookResult.Continue;
     }
 
@@ -1200,7 +1172,6 @@ public sealed class SleeperEngine
         if (e.Userid == null) return HookResult.Continue;
         int slot = e.Userid.Slot;
         _bots?.OnDisconnect(slot);
-        _gloveStyledSlots.Remove(slot);
 
         if (_mole != null && slot == _mole.Slot) _mole = null;
         if (_nextMole != null && slot == _nextMole.Slot) _nextMole = null;
@@ -1630,232 +1601,12 @@ public sealed class SleeperEngine
                $"<font class='fontSize-s' color='#b0b0b0'>{progress:0.0}s</font>";
     }
 
-private const bool EnableSleeperGloves = true;
     private static readonly bool DebugLogging = true;
 
     private static void Log(string msg)
     {
         if (!DebugLogging) return;
         try { Server.PrintToConsole($"[Sleeper] {msg}"); } catch { }
-    }
-
-    private static void GearLog(CCSPlayerController p, string msg) => Log(msg);
-
-    private void Gear(CCSPlayerController p)
-    {
-        if (!EnableSleeperGloves) { Log("Gear skipped: EnableSleeperGloves is false"); return; }
-        if (p == null || !p.IsValid || !Alive(p)) { Log("Gear skipped: player invalid or dead"); return; }
-        var pawn = P(p);
-        if (pawn == null) { Log("Gear skipped: no pawn"); return; }
-
-        try { ApplyRedGloves(p, pawn); }
-        catch (Exception ex) { GearLog(p, $"gloves FAILED: {ex.GetType().Name}: {ex.Message}"); }
-    }
-
-    // ---- econ attribute helper ----
-    private const string AttrSigWindows = "48 89 4C 24 ? 53 41 55 41 56";
-    private const string AttrSigLinux = "55 48 89 E5 41 57 41 56 41 55 49 89 FD 41 54 53 48 89 F3 48 83 EC ? F3 0F 11 85";
-    private static MemoryFunctionVoid<nint, string, float> _setAttr;
-    private static bool _setAttrBroken;
-    private static ulong _nextItemId = 65578;
-
-    private static void SetAttr(CAttributeList list, string name, float value)
-    {
-        if (_setAttrBroken || list == null) return;
-        try
-        {
-            _setAttr ??= new MemoryFunctionVoid<nint, string, float>(
-                RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? AttrSigWindows : AttrSigLinux);
-            _setAttr.Invoke(list.Handle, name, value);
-        }
-        catch
-        {
-            _setAttrBroken = true;
-        }
-    }
-
-    private static bool _guidelinesBlocked;
-
-    private static void TrySet(Action set)
-    {
-        try { set(); }
-        catch (Exception ex) when (ex.Message.Contains("FollowCS2ServerGuidelines"))
-        {
-            _guidelinesBlocked = true;
-        }
-        catch { }
-    }
-
-    private static bool TrySetLogged(CCSPlayerController p, string what, Action set)
-    {
-        try { set(); return true; }
-        catch (Exception ex)
-        {
-            if (ex.Message.Contains("FollowCS2ServerGuidelines"))
-            {
-                _guidelinesBlocked = true;
-                GearLog(p, $"glove BLOCKED: {what} (guidelines)");
-            }
-            else GearLog(p, $"glove FAILED: {what} -> {ex.GetType().Name}: {ex.Message}");
-            return false;
-        }
-    }
-
-    private static void StampItemId(CEconItemView item, CCSPlayerController p)
-    {
-        var id = _nextItemId++;
-        if (id == 0) id = _nextItemId++;
-        TrySet(() => item.ItemID = id);
-        TrySet(() => item.ItemIDLow = (uint)(id & 0xFFFFFFFF));
-        TrySet(() => item.ItemIDHigh = (uint)(id >> 32));
-
-        uint accountId = p.SteamID != 0 ? (uint)(p.SteamID & 0xFFFFFFFF) : (uint)(1000 + p.Slot);
-        TrySet(() => item.AccountID = accountId);
-    }
-
-    private const string GloveBodygroup = "first_or_third_person";
-
-    private void ApplyRedGloves(CCSPlayerController p, CCSPlayerPawn pawn)
-    {
-        if (p == null || !p.IsValid || pawn == null || !pawn.IsValid) return;
-
-        var item = pawn.EconGloves;
-        if (item == null) { GearLog(p, "glove FAIL: EconGloves is null"); return; }
-
-        var (defIndex, paintKit) = ResolveRedGloves(_cfg.MoleGloves);
-        int roundGen = _roundGen;
-        int slot = p.Slot;
-
-        // Definition index is the write that must stick. If it is blocked the rest is pointless.
-        if (!TrySetLogged(p, "ItemDefinitionIndex", () => item.ItemDefinitionIndex = defIndex))
-        {
-            GearLog(p, "gloves need \"FollowCS2ServerGuidelines\": false in addons/counterstrikesharp/configs/core.json, then a server restart");
-            return;
-        }
-
-        TrySet(() => item.NetworkedDynamicAttributes.Attributes.RemoveAll());
-        TrySet(() => item.AttributeList.Attributes.RemoveAll());
-
-        StampItemId(item, p);
-        TrySet(() => item.EntityQuality = 3);
-        TrySet(() => item.EntityLevel = 1);
-        TrySet(() => item.Initialized = true);
-
-        SetAttr(item.NetworkedDynamicAttributes, "set item texture prefab", paintKit);
-        SetAttr(item.NetworkedDynamicAttributes, "set item texture seed", 0f);
-        SetAttr(item.NetworkedDynamicAttributes, "set item texture wear", 0.001f);
-        SetAttr(item.AttributeList, "set item texture prefab", paintKit);
-        SetAttr(item.AttributeList, "set item texture seed", 0f);
-        SetAttr(item.AttributeList, "set item texture wear", 0.001f);
-
-        TrySet(() => pawn.EconGloves = item);
-        TrySet(() => pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},1"));
-
-        _gloveStyledSlots.Add(slot);
-        PushGloves(pawn);
-
-        GearLog(p, $"gloves applied def={defIndex} paint={paintKit} attrOk={!_setAttrBroken} blocked={_guidelinesBlocked}");
-
-        // CS2's spawn/equip pass overwrites EconGloves shortly after role assignment
-        _host.AddTimer(0.5f, () => ReassertGloves(slot, roundGen, defIndex));
-        _host.AddTimer(1.5f, () => ReassertGloves(slot, roundGen, defIndex));
-    }
-
-    private static void PushGloves(CCSPlayerPawn pawn)
-    {
-        unchecked { pawn.EconGlovesChanged++; }
-        Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
-        Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
-    }
-
-    private void ReassertGloves(int slot, int roundGen, ushort defIndex)
-    {
-        if (roundGen != _roundGen || !_roundLive) return;
-        var player = Utilities.GetPlayers().FirstOrDefault(x => x != null && x.IsValid && x.Slot == slot);
-        if (player == null || !Alive(player) || _mole == null || player.Slot != _mole.Slot) return;
-
-        var pw = P(player);
-        if (pw == null || !pw.IsValid || pw.LifeState != (byte)LifeState_t.LIFE_ALIVE) return;
-
-        var gl = pw.EconGloves;
-        if (gl == null) return;
-
-        if (gl.ItemDefinitionIndex != defIndex)
-        {
-            TrySet(() => gl.ItemDefinitionIndex = defIndex);
-            TrySet(() => gl.Initialized = true);
-        }
-        TrySet(() => pw.EconGloves = gl);
-        PushGloves(pw);
-    }
-
-    private void CmdGloveTest(CCSPlayerController p, CommandInfo info)
-    {
-        if (p == null || !p.IsValid) return;
-        var pawn = P(p);
-        if (pawn == null || !Alive(p)) { info.ReplyToCommand("You must be alive."); return; }
-
-        ApplyRedGloves(p, pawn);
-
-        var g = pawn.EconGloves;
-        info.ReplyToCommand(
-            $"def={g?.ItemDefinitionIndex} quality={g?.EntityQuality} account={g?.AccountID} init={g?.Initialized} " +
-            $"netAttrs={g?.NetworkedDynamicAttributes.Attributes.Count} attrs={g?.AttributeList.Attributes.Count} " +
-            $"changed={pawn.EconGlovesChanged} guidelinesBlocked={_guidelinesBlocked} attrNativeBroken={_setAttrBroken}");
-    }
-
-    private void ResetAllStyledGloves()
-    {
-        if (_gloveStyledSlots.Count == 0) return;
-        foreach (var slot in _gloveStyledSlots.ToList())
-        {
-            var p = Utilities.GetPlayers().FirstOrDefault(x => x != null && x.IsValid && x.Slot == slot);
-            if (p != null) ResetGloves(p);
-        }
-    }
-
-    private void ResetGloves(CCSPlayerController p)
-    {
-        if (p == null || !p.IsValid || !Alive(p)) return;
-        _gloveStyledSlots.Remove(p.Slot);
-        var pawn = P(p);
-        if (pawn == null || !pawn.IsValid) return;
-
-        try
-        {
-            var item = pawn.EconGloves;
-            TrySet(() => item.NetworkedDynamicAttributes.Attributes.RemoveAll());
-            TrySet(() => item.AttributeList.Attributes.RemoveAll());
-            TrySet(() => item.ItemDefinitionIndex = 0);
-            TrySet(() => item.ItemID = 0);
-            TrySet(() => item.ItemIDLow = 0);
-            TrySet(() => item.ItemIDHigh = 0);
-            TrySet(() => item.EntityQuality = 0);
-            TrySet(() => item.Initialized = false);
-            TrySet(() => pawn.EconGloves = item);
-
-            PushGloves(pawn);
-            pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},0");
-        }
-        catch (Exception ex)
-        {
-            Log($"ResetGloves FAILED for {p.PlayerName}: {ex.GetType().Name}: {ex.Message}");
-        }
-    }
-
-    private static (ushort defIndex, int paintKit) ResolveRedGloves(string configured)
-    {
-        var key = configured?.Trim().ToLowerInvariant() ?? "";
-        return key switch
-        {
-            var s when s.Contains("sport") => (5030, 10075),
-            var s when s.Contains("moto") => (5033, 10079),
-            var s when s.Contains("slick") || s.Contains("driver") => (5031, 10069),
-            var s when s.Contains("bloodhound") => (5027, 10006),
-            var s when s.Contains("handwrap") || s.Contains("leather") => (5032, 10053),
-            var s when s.Contains("brokenfang") => (4725, 10085),
-            _ => (5034, 10033)
-        };
     }
 
     private void StopDefuse(string hud)
