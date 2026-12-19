@@ -348,6 +348,75 @@ public sealed class SleeperBotAI
         _voteCycleId++;
     }
 
+    public void OnSleeperVictory(CCSPlayerController mole)
+    {
+        _nextCombatTime = 0f;
+        var aliveT = GetValidPlayers().Where(p => p.IsBot && p.TeamNum == 2 && SleeperEngine.IsAlive(p) && (mole == null || p.Slot != mole.Slot)).ToList();
+        if (aliveT.Count > 0 && mole != null)
+        {
+            var speaker = aliveT[Random.Shared.Next(aliveT.Count)];
+            TrySayTeam(speaker, $"get {ShortName(mole.PlayerName)} they were the sleeper!", isCommand: false, bypassCooldown: true);
+        }
+    }
+
+    public void TickPostRoundSleeperWin(float delta, float now)
+    {
+        var mole = _engine.Mole;
+        if (mole == null || !mole.IsValid || !SleeperEngine.IsAlive(mole)) return;
+
+        var mp = SleeperEngine.GetPawn(mole);
+        if (mp?.AbsOrigin == null) return;
+
+        var players = GetValidPlayers();
+
+        // CTs must not shoot the Sleeper once the defusal is done
+        foreach (var ct in players.Where(p => p.IsBot && p.TeamNum == 3 && SleeperEngine.IsAlive(p)))
+            LockBotFire(ct, 20);
+
+        // Terrorists must turn on and try to kill the Sleeper even if not voted as suspect
+        if (now < _nextCombatTime) return;
+        _nextCombatTime = now + 0.16f;
+
+        foreach (var bot in players.Where(p => p.IsBot && p.TeamNum == 2 && p.Slot != mole.Slot && SleeperEngine.IsAlive(p)))
+        {
+            var bp = SleeperEngine.GetPawn(bot);
+            if (bp?.AbsOrigin == null) continue;
+
+            float dist = Dist2D(bp.AbsOrigin, mp.AbsOrigin);
+            float dz = MathF.Abs(bp.AbsOrigin.Z - mp.AbsOrigin.Z);
+
+            if (dist > 130f && dist <= 340f && dz <= 55f)
+                SteerToward(bot, bp, mp.AbsOrigin, 220f, now);
+
+            if (dist > 520f || dz > 85f) continue;
+
+            var mem = GetMemory(bot.Slot);
+            float yaw = YawTo(bp.AbsOrigin, mp.AbsOrigin);
+            ZeroOrKeepVelocityWithYaw(bp, yaw);
+
+            if (now < mem.NextAttackTime) continue;
+            mem.NextAttackTime = now + 0.22f + (float)Random.Shared.NextDouble() * 0.18f;
+
+            float hitChance = Math.Clamp(0.65f - (dist / 1000f), 0.25f, 0.62f);
+            try { bp.EmitSound("Weapon_AK47.Single"); } catch { }
+
+            if (Random.Shared.NextDouble() <= hitChance && mp.Health > 0)
+            {
+                int dmg = Math.Clamp((int)MathF.Round(14f + (float)Random.Shared.NextDouble() * 14f), 12, 26);
+                int nextHp = Math.Max(0, mp.Health - dmg);
+                mp.Health = nextHp;
+                SleeperEngine.MarkDirty(mp, "CBaseEntity", "m_iHealth");
+
+                if (nextHp <= 0)
+                {
+                    _pendingBotKills[mole.Slot] = (bot.Slot, now);
+                    try { mp.CommitSuicide(false, true); } catch { }
+                    break;
+                }
+            }
+        }
+    }
+
     public void OnMarkedSuspectKilled(CCSPlayerController victim, bool wasSleeper)
     {
         var now = Server.CurrentTime;
@@ -1033,6 +1102,24 @@ public sealed class SleeperBotAI
                 }
             }
 
+            // Continuously suspect Sleeper or Decoy if seen actively defusing
+            CCSPlayerController activeDefuser =
+                _engine.IsMoleDefusing ? mole :
+                _engine.IsDecoyBarActive ? decoy : null;
+
+            if (!isSleeper && activeDefuser != null && activeDefuser.IsValid && activeDefuser.Slot != bot.Slot && SleeperEngine.IsAlive(activeDefuser))
+            {
+                var dp = SleeperEngine.GetPawn(activeDefuser);
+                if (dp?.AbsOrigin != null &&
+                    Dist2D(pawn.AbsOrigin, dp.AbsOrigin) <= 550f &&
+                    MathF.Abs(pawn.AbsOrigin.Z - dp.AbsOrigin.Z) <= 75f &&
+                    IsFacing(pawn, dp.AbsOrigin, 0.3f))
+                {
+                    AddSuspicion(mem, activeDefuser.Slot, 60f);
+                    mem.NextVoteCheckTime = Math.Min(mem.NextVoteCheckTime, now + 1.2f);
+                }
+            }
+
             if (!isSleeper && liveElapsed >= 10.0f && now >= mem.NextGloveCheckTime)
             {
                 mem.NextGloveCheckTime = now + 2.5f + (float)Random.Shared.NextDouble() * 1.2f;
@@ -1159,7 +1246,10 @@ public sealed class SleeperBotAI
 
         if (existingVoteExists && (now - _lastTVoteTime) < 4.0f) return;
 
-        bool caughtDefusing = _bombPlanted && topSusp >= 55f;
+        bool caughtDefusing = _bombPlanted && (
+            topSusp >= 55f ||
+            (_engine.IsMoleDefusing && mole != null && mole.Slot != bot.Slot) ||
+            (_engine.IsDecoyBarActive && decoy != null && decoy.Slot != bot.Slot));
 
         if (!existingVoteExists)
         {
@@ -1783,6 +1873,8 @@ public sealed class SleeperBotAI
 
     private bool ShouldCtBotProtect(CCSPlayerController ctBot, CCSPlayerController tTarget)
     {
+        if (_engine.IsMoleWonRound && _engine.Mole != null && tTarget.Slot == _engine.Mole.Slot)
+            return true;
         if (_damagedCtSlots.Contains(tTarget.Slot)) return false;
         var mem = GetMemory(ctBot.Slot);
         if (mem.BelievedSleeperSlot == tTarget.Slot) return true;
@@ -1820,6 +1912,9 @@ public sealed class SleeperBotAI
         }
         catch { }
     }
+
+    internal static void RefundDamageDirect(CCSPlayerController victim, int dmgHealth, int dmgArmor) =>
+        RefundDamage(victim, dmgHealth, dmgArmor);
 
     private static void RefundDamage(CCSPlayerController victim, int dmgHealth, int dmgArmor)
     {
