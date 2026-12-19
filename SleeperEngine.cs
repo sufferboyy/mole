@@ -16,6 +16,7 @@ public sealed class SleeperEngine
 {
     private readonly BasePlugin _host;
     private SleeperConfig _cfg;
+    private SleeperBotAI _bots;
 
     private SleeperMode _mode = SleeperMode.Standard;
     private SleeperMode? _pendingMode;
@@ -57,6 +58,20 @@ public sealed class SleeperEngine
     public SleeperMode Mode => _mode;
     public SleeperMode? PendingMode => _pendingMode;
 
+    // Internal read-only surface for SleeperBotAI
+    internal bool IsRoundLive => _roundLive;
+    internal float CurrentTime => Server.CurrentTime;
+    internal CCSPlayerController Mole => _mole;
+    internal CCSPlayerController Decoy => _decoy;
+    internal CCSPlayerController MarkedSuspect => _markedSuspect;
+    internal bool IsMoleDefusing => _defusing;
+    internal bool IsDecoyBarActive => _decoyBarActive;
+    internal bool IsDecoyLocked => _decoyLocked;
+    internal float DroneCooldownUntil => _droneCooldownUntil;
+    internal float JamCooldownUntil => _jamCooldownUntil;
+    internal float JamUntil => _jamUntil;
+    internal IReadOnlyDictionary<int, int> SuspectVotes => _suspectVotes;
+
     public SleeperEngine(BasePlugin host) => _host = host;
 
     public void Load()
@@ -66,10 +81,13 @@ public sealed class SleeperEngine
             ? SleeperMode.Infected
             : SleeperMode.Standard;
 
+        _bots = new SleeperBotAI(_host, this, _cfg);
+
         ApplyNoTeamkillKick();
 
         _host.RegisterEventHandler<EventRoundStart>(OnRoundStart);
         _host.RegisterEventHandler<EventRoundFreezeEnd>(OnFreezeEnd);
+        _host.RegisterEventHandler<EventBombPlanted>(OnBombPlanted);
         _host.RegisterEventHandler<EventBombDefused>(OnBombDefused);
         _host.RegisterEventHandler<EventBombExploded>(OnBombExploded);
         _host.RegisterEventHandler<EventPlayerHurt>(OnPlayerHurt);
@@ -91,9 +109,6 @@ public sealed class SleeperEngine
 
     // ---------- no teamkill kicks ----------
 
-    // CS2 kicks players via its built-in team-damage cvars. Disable them (and push the
-    // thresholds out of reach as a fallback). Reapplied every round in case server.cfg or a
-    // map change resets them.
     private static void ApplyNoTeamkillKick()
     {
         Server.ExecuteCommand("mp_autokick 0");
@@ -151,7 +166,6 @@ public sealed class SleeperEngine
     private HookResult OnRoundStart(EventRoundStart e, GameEventInfo info)
     {
         ApplyNoTeamkillKick();
-
         RestoreMaskedMoleName();
 
         var rules = Utilities.GetGameRules();
@@ -187,6 +201,8 @@ public sealed class SleeperEngine
         _markedSuspect = null;
         _infections = 0; _assignTries = 0; _roundLive = true;
 
+        _bots?.OnRoundStart();
+
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
         if (_mode == SleeperMode.Infected && _cfg.IntelEnabled)
             _host.AddTimer(_cfg.RevealDelay + _cfg.IntelDelay, SendIntel);
@@ -200,12 +216,18 @@ public sealed class SleeperEngine
         return HookResult.Continue;
     }
 
+    private HookResult OnBombPlanted(EventBombPlanted e, GameEventInfo info)
+    {
+        _bots?.OnBombPlanted();
+        return HookResult.Continue;
+    }
+
     private void AssignRoles()
     {
         if (!_roundLive || _mole != null) return;
 
         var ts = Utilities.GetPlayers()
-            .Where(p => p.TeamNum == 2 && (_cfg.AllowBots || !p.IsBot))
+            .Where(p => p != null && p.IsValid && p.TeamNum == 2 && (_cfg.AllowBots || !p.IsBot))
             .ToList();
 
         if (ts.Count == 0)
@@ -229,9 +251,10 @@ public sealed class SleeperEngine
             if (Random.Shared.NextDouble() < _cfg.NoMoleChance)
             {
                 _rolesAssigned = true;
+                _bots?.OnRolesAssigned(null, null, _intelSuspects);
                 return;
             }
-            var pool = ts.Count > 1 ? ts.Where(p => p.SteamID != _lastMoleId).ToList() : ts;
+            var pool = ts.Count > 1 ? ts.Where(p => p.SteamID != _lastMoleId || p.IsBot).ToList() : ts;
             if (pool.Count == 0) pool = ts;
             _mole = pool[Random.Shared.Next(pool.Count)];
         }
@@ -239,22 +262,27 @@ public sealed class SleeperEngine
         _lastMoleId = _mole.SteamID;
         Gear(_mole);
 
-        _mole.PrintToChat($" {Green}[Game]{Default} You are the {Red}SLEEPER{Default}. Hold {Yellow}E{Default} on the bomb.");
-        if (_streak > 0)
+        if (!_mole.IsBot)
         {
-            _mole.PrintToChat($" {Green}[Game]{Default} You survived. Streak: {_streak}.");
+            _mole.PrintToChat($" {Green}[Game]{Default} You are the {Red}SLEEPER{Default}. Hold {Yellow}E{Default} on the bomb.");
+            if (_streak > 0)
+                _mole.PrintToChat($" {Green}[Game]{Default} You survived. Streak: {_streak}.");
         }
 
         var decoyPool = ts.Where(p => p.Slot != _mole.Slot).ToList();
         if (_cfg.DecoyEnabled && decoyPool.Count > 0 && Random.Shared.NextDouble() <= _cfg.DecoyChance)
         {
             _decoy = decoyPool[Random.Shared.Next(decoyPool.Count)];
-            _decoy.PrintToChat($" {Orange}[DECOY]{Default} You are the {Orange}DECOY{Default}. " +
-                               $"Hold {Yellow}E{Default} on the bomb for {_cfg.DecoyCap:0}s — it looks identical but never finishes.");
+            if (!_decoy.IsBot)
+            {
+                _decoy.PrintToChat($" {Orange}[DECOY]{Default} You are the {Orange}DECOY{Default}. " +
+                                   $"Hold {Yellow}E{Default} on the bomb for {_cfg.DecoyCap:0}s — it looks identical but never finishes.");
+            }
         }
 
         BuildIntelSuspects(decoyPool);
         _rolesAssigned = true;
+        _bots?.OnRolesAssigned(_mole, _decoy, _intelSuspects);
     }
 
     private void BuildIntelSuspects(List<CCSPlayerController> otherTs)
@@ -278,6 +306,51 @@ public sealed class SleeperEngine
             (_intelSuspects[0], _intelSuspects[1]) = (_intelSuspects[1], _intelSuspects[0]);
     }
 
+    // ---------- bomb stealing (Sleeper mechanic) ----------
+
+    internal bool StealBombFromCarrier(CCSPlayerController carrier, CCSPlayerController sleeper)
+    {
+        if (carrier == null || !carrier.IsValid || !Alive(carrier) || carrier.TeamNum != 2) return false;
+        if (sleeper == null || !sleeper.IsValid || !Alive(sleeper) || sleeper.TeamNum != 2) return false;
+        if (carrier.Slot == sleeper.Slot) return false;
+
+        var carrierPawn = P(carrier);
+        var weapons = carrierPawn?.WeaponServices?.MyWeapons;
+        if (weapons == null) return false;
+
+        CBasePlayerWeapon c4 = null;
+        foreach (var handle in weapons)
+        {
+            var w = handle?.Value;
+            if (w != null && w.IsValid && string.Equals(w.DesignerName, "weapon_c4", StringComparison.OrdinalIgnoreCase))
+            {
+                c4 = w;
+                break;
+            }
+        }
+        if (c4 == null) return false;
+
+        var pos = carrierPawn.AbsOrigin != null
+            ? new Vector(carrierPawn.AbsOrigin.X, carrierPawn.AbsOrigin.Y, carrierPawn.AbsOrigin.Z)
+            : null;
+
+        try
+        {
+            c4.Remove();
+            sleeper.GiveNamedItem("weapon_c4");
+            if (!sleeper.IsBot)
+                sleeper.PrintToChat($" {Green}[Game]{Default} You lifted the bomb off {Yellow}{carrier.PlayerName}{Default}'s back.");
+            Log($"Sleeper {sleeper.PlayerName} stole C4 from {carrier.PlayerName}");
+            _bots?.OnBombStolen(carrier, sleeper, pos);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log($"StealBombFromCarrier FAILED: {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+
     // ---------- tick ----------
 
     public void OnTick()
@@ -297,8 +370,16 @@ public sealed class SleeperEngine
         if (!_roundLive) return;
         var bomb = Utilities.FindAllEntitiesByDesignerName<CBaseEntity>("planted_c4").FirstOrDefault();
 
+        _bots?.OnTick(delta, bomb);
         TickMole(delta, bomb);
         if (_cfg.DecoyEnabled) TickDecoy(delta, bomb);
+    }
+
+    private bool IsHoldingUse(CCSPlayerController p)
+    {
+        if (p == null || !p.IsValid) return false;
+        if (p.IsBot) return _bots != null && _bots.IsHoldingUse(p.Slot);
+        return (p.Buttons & PlayerButtons.Use) != 0;
     }
 
     private void TickMole(float delta, CBaseEntity bomb)
@@ -309,7 +390,7 @@ public sealed class SleeperEngine
         if (bomb == null) { if (_defusing) StopDefuse(""); return; }
 
         var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Length();
-        if (dist > _cfg.Radius || (_mole.Buttons & PlayerButtons.Use) == 0)
+        if (dist > _cfg.Radius || !IsHoldingUse(_mole))
         {
             if (_defusing) StopDefuse("<br><br><br><br><br><br><br><br><font color='#ff9800'>DEFUSE INTERRUPTED</font>");
             return;
@@ -319,13 +400,14 @@ public sealed class SleeperEngine
         {
             _defusing = true;
             EmitWorld("c4.disarmstart");
-            BeginDefuseBar(pawn, _cfg.DefuseTime);   // native CT defuse bar
+            BeginDefuseBar(pawn, _cfg.DefuseTime);
+            _bots?.OnDefuseStarted(_mole, isRealSleeper: true);
         }
 
         float needed = _cfg.DefuseTime;
         _progress += delta;
 
-        HoldLikeDefuser(_mole, pawn);                 // crouch + frozen in place
+        HoldLikeDefuser(_mole, pawn);
 
         if (_progress >= needed) CompleteDefuse();
     }
@@ -338,7 +420,7 @@ public sealed class SleeperEngine
         if (bomb == null) return;
 
         var dist = (pawn.AbsOrigin! - bomb.AbsOrigin!).Length();
-        bool engaged = dist <= _cfg.Radius && (_decoy.Buttons & PlayerButtons.Use) != 0;
+        bool engaged = dist <= _cfg.Radius && IsHoldingUse(_decoy);
 
         if (!engaged)
         {
@@ -349,8 +431,13 @@ public sealed class SleeperEngine
         }
         if (_decoyLocked) return;
 
-        // identical to the real thing: same native bar, same crouch/freeze
-        if (!_decoyBarActive) { BeginDefuseBar(pawn, _cfg.DecoyCap); EmitWorld("c4.disarmstart"); _decoyBarActive = true; }
+        if (!_decoyBarActive)
+        {
+            BeginDefuseBar(pawn, _cfg.DecoyCap);
+            EmitWorld("c4.disarmstart");
+            _decoyBarActive = true;
+            _bots?.OnDefuseStarted(_decoy, isRealSleeper: false);
+        }
         HoldLikeDefuser(_decoy, pawn);
         _decoyProgress += delta;
 
@@ -360,10 +447,13 @@ public sealed class SleeperEngine
         _decoyLocked = true;
         ReleaseDefuser(_decoy, pawn);
         _decoyBarActive = false;
-        _decoy.PrintToCenterHtml("<br><br><br><br><br><br><br><br><font color='#ff5252'><b>FAILED</b></font><br><font class='fontSize-s'>You are the decoy.</font>");
+        if (!_decoy.IsBot)
+            _decoy.PrintToCenterHtml("<br><br><br><br><br><br><br><br><font color='#ff5252'><b>FAILED</b></font><br><font class='fontSize-s'>You are the decoy.</font>");
 
-        foreach (var t in Utilities.GetPlayers().Where(p => p.TeamNum == 2))
+        foreach (var t in Utilities.GetPlayers().Where(p => p != null && p.IsValid && p.TeamNum == 2 && !p.IsBot))
             t.PrintToChat($" {Orange}[DECOY]{Default} A defuse just failed. It was a decoy.");
+
+        _bots?.OnDecoyDefuseFailed(_decoy, bomb.AbsOrigin);
     }
 
     private void CompleteDefuse()
@@ -377,11 +467,11 @@ public sealed class SleeperEngine
         Pay(_mole, _cfg.MoleReward);
         _streak++;
 
-        foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3))
+        foreach (var ct in Utilities.GetPlayers().Where(p => p != null && p.IsValid && p.TeamNum == 3))
             Pay(ct, _cfg.CtHelperReward);
 
         _nextMole = _mole;
-        _moleWonRound = true;   // arms Pre hooks for win panel & MVP banner
+        _moleWonRound = true;
 
         _sleeperDefused = true;
         _roundEnded = false;
@@ -389,10 +479,6 @@ public sealed class SleeperEngine
 
         DefuseBombEntity();
 
-        // Keep BombPlanted = true and RoundWinStatus = 0 while setting BombDefused = true.
-        // CS2's CheckWinConditions() sees (m_bBombPlanted && m_bBombDefused), natively records
-        // the CT win in its internal score history, increments TotalRoundsPlayed, and calls
-        // TerminateRound(5f, BombDefused) on the next tick.
         var rules = Utilities.GetGameRules();
         if (rules != null)
         {
@@ -401,9 +487,50 @@ public sealed class SleeperEngine
             Log($"CompleteDefuse: planted={rules.BombPlanted} defused={rules.BombDefused} winStatus={rules.RoundWinStatus} rounds={rules.TotalRoundsPlayed} ctScore={_ctScoreAtWin}");
         }
 
-        // Fallback if CheckWinConditions() did not run (e.g. custom server convars).
         _host.AddTimer(0.25f, FinishRoundEnd);
         _host.AddTimer(0.75f, FinishRoundEnd);
+    }
+
+    // Standard CT bot bomb defusal takeover (when Sleeper is dead or clock is critically low)
+    internal void CompleteCtBotDefuse(CCSPlayerController bot)
+    {
+        if (!_roundLive || _sleeperDefused) return;
+        _roundLive = false;
+        _defusing = false;
+        _progress = 0;
+        _roundEnded = false;
+        _ctScoreAtWin = CtScore();
+
+        EmitWorld("c4.disarmfinish");
+        DefuseBombEntity();
+
+        if (Alive(_mole))
+        {
+            Pay(_mole, -_cfg.MoleFailPenalty);
+            Server.PrintToChatAll($" {Green}[Game]{Default} {Yellow}{bot.PlayerName}{Default} beat the sleeper, {Yellow}{_mole.PlayerName}{Default}, to it.");
+        }
+
+        var rules = Utilities.GetGameRules();
+        if (rules != null)
+        {
+            try { rules.BombPlanted = true; } catch { }
+            try { rules.BombDefused = true; } catch { }
+        }
+
+        _host.AddTimer(0.25f, () =>
+        {
+            if (_roundEnded) return;
+            var r = Utilities.GetGameRules();
+            if (r == null || r.RoundWinStatus != 0) return;
+            if (CtScore() == _ctScoreAtWin)
+            {
+                _bonusGamePhase = r.GamePhase;
+                _sleeperCtBonus++;
+                AwardCtRoundWin(r);
+            }
+            try { r.BombDefused = true; r.BombPlanted = false; } catch { }
+            r.TerminateRound(5f, RoundEndReason.BombDefused);
+        });
     }
 
     private static void DefuseBombEntity()
@@ -428,7 +555,6 @@ public sealed class SleeperEngine
         var rules = Utilities.GetGameRules();
         if (rules == null) return;
 
-        // If RoundWinStatus is already non-zero, CheckWinConditions() / TerminateRound already ran natively.
         if (rules.RoundWinStatus != 0) return;
 
         int now = CtScore();
@@ -443,7 +569,7 @@ public sealed class SleeperEngine
         {
             int roundIdx = rules.TotalRoundsPlayed;
             if (roundIdx >= 0 && roundIdx < rules.MatchStats_RoundResults.Length)
-                rules.MatchStats_RoundResults[roundIdx] = 2; // 2 = CT win by bomb defusal
+                rules.MatchStats_RoundResults[roundIdx] = 2;
         }
         catch { }
 
@@ -456,7 +582,6 @@ public sealed class SleeperEngine
         }
         catch { }
 
-        // Leave RoundWinStatus == 0 before calling TerminateRound, or TerminateRound will abort early.
         try { rules.BombDefused = true; } catch { }
         try { rules.BombPlanted = false; } catch { }
 
@@ -464,7 +589,6 @@ public sealed class SleeperEngine
         Log($"fallback round terminated for CTs (totalRounds={rules.TotalRoundsPlayed}, ctScore={CtScore()}, bonus={_sleeperCtBonus})");
     }
 
-    // Keeps the C4 entity marked defused and non-ticking during the 5s post-round delay.
     private void HoldDefusedState()
     {
         if (!_sleeperDefused) return;
@@ -528,8 +652,6 @@ public sealed class SleeperEngine
         catch (Exception ex) { Log($"AwardCtRoundWin FAILED: {ex.GetType().Name}: {ex.Message}"); }
     }
 
-    // If the fallback path was used, CS2's internal round counter lacks _sleeperCtBonus and overwrites
-    // the active half score on the next regular round end; re-apply the missing Sleeper point(s) here.
     private static void EnsureCtBonusApplied(CCSGameRules rules, int bonus)
     {
         if (bonus <= 0) return;
@@ -561,8 +683,6 @@ public sealed class SleeperEngine
         catch { }
     }
 
-    // Default music kit forced onto round_mvp (1 = Valve, Counter-Strike 2). Overwriting the field
-    // replaces the winner's equipped kit, so their track does not play underneath.
     private const long DefaultMusicKit = 1;
 
     private static void SetPlayerName(CCSPlayerController p, string name)
@@ -593,6 +713,10 @@ public sealed class SleeperEngine
     }
 
     // ---------- native defuse look + defuser movement lock ----------
+
+    internal void BeginBotDefuseBar(CCSPlayerPawn pawn, float seconds) => BeginDefuseBar(pawn, seconds);
+    internal void HoldBotLikeDefuser(CCSPlayerController who, CCSPlayerPawn pawn) => HoldLikeDefuser(who, pawn);
+    internal void ReleaseBotDefuser(CCSPlayerController who, CCSPlayerPawn pawn) => ReleaseDefuser(who, pawn);
 
     private static void BeginDefuseBar(CCSPlayerPawn pawn, float seconds)
     {
@@ -626,7 +750,6 @@ public sealed class SleeperEngine
                 Dirty(pawn, "CCSPlayerPawn", "m_flVelocityModifier");
             }
 
-            // Force crouched state directly on pawn flags and movement services
             if ((pawn.Flags & (uint)PlayerFlags.FL_DUCKING) == 0)
             {
                 pawn.Flags |= (uint)PlayerFlags.FL_DUCKING;
@@ -643,12 +766,15 @@ public sealed class SleeperEngine
                 }
             }
 
-            var now = Server.CurrentTime;
-            bool holding = (who.Buttons & PlayerButtons.Duck) != 0;
-            if (!holding && (!_duckCmdAt.TryGetValue(who.Slot, out var last) || now - last > 0.1f))
+            if (!who.IsBot)
             {
-                who.ExecuteClientCommand("+duck");
-                _duckCmdAt[who.Slot] = now;
+                var now = Server.CurrentTime;
+                bool holding = (who.Buttons & PlayerButtons.Duck) != 0;
+                if (!holding && (!_duckCmdAt.TryGetValue(who.Slot, out var last) || now - last > 0.1f))
+                {
+                    who.ExecuteClientCommand("+duck");
+                    _duckCmdAt[who.Slot] = now;
+                }
             }
         }
         catch { }
@@ -656,7 +782,7 @@ public sealed class SleeperEngine
 
     private void ReleaseDefuser(CCSPlayerController who, CCSPlayerPawn pawn)
     {
-        try { if (who != null && who.IsValid) who.ExecuteClientCommand("-duck"); } catch { }
+        try { if (who != null && who.IsValid && !who.IsBot) who.ExecuteClientCommand("-duck"); } catch { }
         if (who != null) _duckCmdAt.Remove(who.Slot);
 
         if (pawn == null) return;
@@ -684,20 +810,19 @@ public sealed class SleeperEngine
         catch { }
     }
 
+    internal static void MarkDirty(CBaseEntity ent, string cls, string field) => Dirty(ent, cls, field);
+
     private static void Dirty(CBaseEntity ent, string cls, string field)
     {
         try { Utilities.SetStateChanged(ent, cls, field); } catch { }
     }
 
-    // ---------- sleeper victory panel (replaces stock ROUND LOST panel) ----------
+    // ---------- sleeper victory panel ----------
 
-    // Avatar masking: the MVP card loads the avatar from the player's SteamID, so the ID is zeroed
-    // while the card shows and restored at the next round start. Set to false to disable.
     private const bool MaskMvpAvatar = true;
     private const string SleeperWinSubtitle = "The Sleeper defused the bomb.";
     private ulong _maskedMoleOriginalSteamId;
 
-    // Keep the stock ROUND WON / ROUND LOST banner, but replace its subtitle line.
     private HookResult OnWinPanel(EventCsWinPanelRound e, GameEventInfo info)
     {
         if (!_moleWonRound) return HookResult.Continue;
@@ -717,11 +842,9 @@ public sealed class SleeperEngine
         Log($"round_mvp hook fired; stock MVP = {e.Userid?.PlayerName}; mole = {_mole?.PlayerName}");
         if (_mole == null || !_mole.IsValid) return HookResult.Continue;
 
-        // Replace the kit on the game's own event (Pre hook) so the winner's own music does not play.
         e.Musickitid = DefaultMusicKit;
-        e.Nomusic = 0;   // numeric field: 0 = play the kit above
+        e.Nomusic = 0;
 
-        // The sleeper is always the MVP when they win.
         var original = e.Userid;
         if (original != null && original.IsValid && original.Slot != _mole.Slot)
         {
@@ -731,9 +854,8 @@ public sealed class SleeperEngine
             Utilities.SetStateChanged(_mole, "CCSPlayerController", "m_iMVPs");
         }
         e.Userid = _mole;
-        e.Reason = 3;   // "defused the bomb"
+        e.Reason = 3;
 
-        // Mask identity: name now, avatar via SteamID.
         if (_maskedMole == null)
         {
             _maskedMole = _mole;
@@ -753,13 +875,10 @@ public sealed class SleeperEngine
 
     private string _winPanelHtml;
 
-    // The stock ROUND WON / ROUND LOST banner cannot be re-worded from a server plugin, so this big
-    // panel is what tells everyone the sleeper won.
     private void DrawMoleWinPanel()
     {
         if (_winPanelHtml == null)
         {
-            // Non-breaking spaces keep the title on a single line.
             var sb = new StringBuilder();
             sb.Append("<font color='#5ce075' class='fontSize-m'><b>&raquo;&nbsp;SLEEPER&nbsp;WINS&nbsp;&laquo;</b></font><br>");
             sb.Append("<font color='#ffffff' class='fontSize-s'>The&nbsp;Sleeper&nbsp;defused&nbsp;the&nbsp;bomb.</font>");
@@ -811,10 +930,13 @@ public sealed class SleeperEngine
         var victim = e.Userid;
         var attacker = e.Attacker;
         if (victim == null || attacker == null || !victim.IsValid || !attacker.IsValid) return HookResult.Continue;
+
+        if (_bots != null && _bots.OnPlayerHurtCheckProtection(attacker, victim, e.DmgHealth, e.DmgArmor))
+            return HookResult.Continue;
+
         if (attacker.TeamNum != 2 || victim.TeamNum != 2 || attacker.Slot == victim.Slot) return HookResult.Continue;
         if (_markedSuspect == null || !_markedSuspect.IsValid || victim.Slot != _markedSuspect.Slot) return HookResult.Continue;
 
-        // Compensate for CS2's ~0.33 friendly-fire damage reduction so Ts deal full damage to a marked suspect
         var pawn = P(victim);
         if (pawn != null && pawn.Health > 1 && e.DmgHealth > 0)
         {
@@ -832,14 +954,31 @@ public sealed class SleeperEngine
         if (victim == null) return HookResult.Continue;
 
         var killer = e.Attacker;
+        bool fromBotSyntheticKill = false;
+        if ((killer == null || !killer.IsValid || killer.Slot == victim.Slot)
+            && _bots != null && _bots.TryConsumePendingBotKill(victim.Slot, out var syntheticKiller))
+        {
+            killer = syntheticKiller;
+            fromBotSyntheticKill = true;
+        }
+
         bool wasMarkedSuspect = _markedSuspect != null && _markedSuspect.IsValid && victim.Slot == _markedSuspect.Slot;
 
-        // Refund the $3300 CS2 teamkill penalty when a Terrorist kills the majority-voted suspect
         if (wasMarkedSuspect && killer != null && killer.IsValid && killer.TeamNum == 2 && killer.Slot != victim.Slot)
         {
-            Pay(killer, 3300);
-            killer.PrintToChat($" {Green}[Game]{Default} Suspect eliminated — teamkill penalty refunded.");
+            if (!fromBotSyntheticKill)
+            {
+                Pay(killer, 3300);
+                if (!killer.IsBot)
+                    killer.PrintToChat($" {Green}[Game]{Default} Suspect eliminated — teamkill penalty refunded.");
+            }
+            else
+            {
+                Server.PrintToChatAll($" {Green}[Game]{Default} {Yellow}{killer.PlayerName}{Default} eliminated marked suspect {Yellow}{victim.PlayerName}{Default}.");
+            }
         }
+
+        _bots?.OnPlayerDeath(victim, killer);
 
         if (victim.TeamNum == 2)
         {
@@ -856,10 +995,11 @@ public sealed class SleeperEngine
 
         _streak = 0;
 
-        if (killer != null && killer.TeamNum == 2 && killer.Slot != _mole.Slot)
+        if (killer != null && killer.IsValid && killer.TeamNum == 2 && killer.Slot != _mole.Slot)
         {
             Pay(killer, _cfg.HunterReward);
-            killer.PrintToChat($" {Green}[Game]{Default} You found the sleeper. +${_cfg.HunterReward}");
+            if (!killer.IsBot)
+                killer.PrintToChat($" {Green}[Game]{Default} You found the sleeper. +${_cfg.HunterReward}");
 
             if (_mode == SleeperMode.Infected && _cfg.InfectionEnabled && _infections < _cfg.MaxInfections)
             {
@@ -870,7 +1010,9 @@ public sealed class SleeperEngine
                     _mole = killer;
                     _infections++;
                     Gear(killer);
-                    killer.PrintToChat($" {Red}[INFECTED]{Default} The role is yours now. You are the sleeper.");
+                    _bots?.OnMoleInfected(killer);
+                    if (!killer.IsBot)
+                        killer.PrintToChat($" {Red}[INFECTED]{Default} The role is yours now. You are the sleeper.");
                     Server.PrintToChatAll($" {Green}[Game]{Default} The sleeper has passed to another T.");
                 });
                 return HookResult.Continue;
@@ -898,6 +1040,7 @@ public sealed class SleeperEngine
         _roundLive = false;
         _defusing = false;
         _roundEnded = true;
+        _bots?.OnRoundEnd();
 
         if (_sleeperCtBonus > 0 && !_sleeperDefused)
         {
@@ -919,6 +1062,8 @@ public sealed class SleeperEngine
     {
         if (e.Userid == null) return HookResult.Continue;
         int slot = e.Userid.Slot;
+        _bots?.OnDisconnect(slot);
+
         if (_mole != null && slot == _mole.Slot) _mole = null;
         if (_nextMole != null && slot == _nextMole.Slot) _nextMole = null;
         if (_decoy != null && slot == _decoy.Slot) _decoy = null;
@@ -937,11 +1082,11 @@ public sealed class SleeperEngine
 
     private void SendIntel()
     {
-        if (!_roundLive || P(_mole)?.AbsOrigin == null) return;
+        if (!_roundLive || _mole == null || _mole.IsBot || P(_mole)?.AbsOrigin == null) return;
         var origin = P(_mole).AbsOrigin!;
 
         var sb = new StringBuilder("<b>INTEL</b><br><font class='fontSize-s'>");
-        foreach (var ct in Utilities.GetPlayers().Where(p => p.TeamNum == 3 && Alive(p)))
+        foreach (var ct in Utilities.GetPlayers().Where(p => p != null && p.IsValid && p.TeamNum == 3 && Alive(p)))
         {
             var d = P(ct)!.AbsOrigin! - origin;
             sb.Append($"{ct.PlayerName}: {d.Length():0}u {Compass(MathF.Atan2(d.Y, d.X) * 180f / MathF.PI)}<br>");
@@ -957,7 +1102,7 @@ public sealed class SleeperEngine
         return dirs[i];
     }
 
-    // ---------- commands ----------
+    // ---------- commands (human + bot shared logic) ----------
 
     private void CmdHelp(CCSPlayerController p, CommandInfo info)
     {
@@ -1006,6 +1151,7 @@ public sealed class SleeperEngine
         if (Server.CurrentTime < _jamUntil)
         {
             p.PrintToChat($" {Red}[Game]{Default} Signal jammed.");
+            _bots?.OnHumanIntelUsed(p, jammed: true, null);
             return;
         }
 
@@ -1018,6 +1164,24 @@ public sealed class SleeperEngine
         p.PrintToChat($" {Green}[Game]{Default} Suspects:");
         foreach (var name in _intelSuspects)
             p.PrintToChat($"   - {Yellow}{name}{Default}");
+
+        _bots?.OnHumanIntelUsed(p, jammed: false, _intelSuspects);
+    }
+
+    internal bool BotExecuteIntel(CCSPlayerController bot, out bool jammed, out List<string> suspects)
+    {
+        jammed = false;
+        suspects = new List<string>();
+        if (bot == null || !bot.IsValid || bot.TeamNum != 3 || !_rolesAssigned) return false;
+
+        if (Server.CurrentTime < _jamUntil)
+        {
+            jammed = true;
+            return true;
+        }
+
+        suspects.AddRange(_intelSuspects);
+        return true;
     }
 
     private void CmdDrone(CCSPlayerController p, CommandInfo info)
@@ -1043,17 +1207,56 @@ public sealed class SleeperEngine
         if (now < _jamUntil)
         {
             p.PrintToChat($" {Red}[Game]{Default} Signal jammed.");
+            _bots?.OnDroneUsed(p, jammed: true, deceased: false, place: null);
             return;
         }
 
         if (_mole == null || !Alive(_mole))
         {
             p.PrintToChat($" {Green}[Game]{Default} Sleeper is deceased.");
+            _bots?.OnDroneUsed(p, jammed: false, deceased: true, place: null);
             return;
         }
 
         var place = FormatPlaceName(P(_mole)?.LastPlaceName);
         p.PrintToChat($" {Green}[Game]{Default} Sleeper spotted near {Yellow}{place}{Default}.");
+        _bots?.OnDroneUsed(p, jammed: false, deceased: false, place: place);
+    }
+
+    internal bool BotExecuteDrone(CCSPlayerController bot, out bool jammed, out bool onCooldown, out bool deceased, out string place)
+    {
+        jammed = false;
+        onCooldown = false;
+        deceased = false;
+        place = null;
+        if (bot == null || !bot.IsValid || bot.TeamNum != 3 || !_rolesAssigned) return false;
+
+        var now = Server.CurrentTime;
+        if (now < _droneCooldownUntil)
+        {
+            onCooldown = true;
+            return true;
+        }
+
+        _droneCooldownUntil = now + 30f;
+
+        if (now < _jamUntil)
+        {
+            jammed = true;
+            _bots?.OnDroneUsed(bot, jammed: true, deceased: false, place: null);
+            return true;
+        }
+
+        if (_mole == null || !Alive(_mole))
+        {
+            deceased = true;
+            _bots?.OnDroneUsed(bot, jammed: false, deceased: true, place: null);
+            return true;
+        }
+
+        place = FormatPlaceName(P(_mole)?.LastPlaceName);
+        _bots?.OnDroneUsed(bot, jammed: false, deceased: false, place: place);
+        return true;
     }
 
     private void CmdJam(CCSPlayerController p, CommandInfo info)
@@ -1080,11 +1283,25 @@ public sealed class SleeperEngine
             return;
         }
 
+        ActivateJam(p);
+    }
+
+    internal bool BotExecuteJam(CCSPlayerController bot)
+    {
+        if (bot == null || !bot.IsValid || bot.TeamNum != 2 || !_roundLive || !_rolesAssigned || !Alive(bot)) return false;
+        if (Server.CurrentTime < _jamCooldownUntil) return false;
+        ActivateJam(bot);
+        return true;
+    }
+
+    private void ActivateJam(CCSPlayerController who)
+    {
+        var now = Server.CurrentTime;
         _jamCooldownUntil = now + 30f;
         _jamUntil = now + 10f;
 
-        foreach (var t in Utilities.GetPlayers().Where(x => x != null && x.IsValid && x.TeamNum == 2))
-            t.PrintToChat($" {Green}[Game]{Default} {Yellow}{p.PlayerName}{Default} activated the jammer! CT intel and drone blocked for 10s.");
+        foreach (var t in Utilities.GetPlayers().Where(x => x != null && x.IsValid && x.TeamNum == 2 && !x.IsBot))
+            t.PrintToChat($" {Green}[Game]{Default} {Yellow}{who.PlayerName}{Default} activated the jammer! CT intel and drone blocked for 10s.");
     }
 
     private void CmdSuspect(CCSPlayerController p, CommandInfo info)
@@ -1140,13 +1357,32 @@ public sealed class SleeperEngine
             return;
         }
 
-        _suspectVotes[p.Slot] = target.Slot;
+        ApplySuspectVote(p, target, aliveTs);
+        _bots?.OnHumanSuspectVote(p, target);
+    }
+
+    internal bool BotExecuteSuspectVote(CCSPlayerController bot, CCSPlayerController target)
+    {
+        if (bot == null || !bot.IsValid || !_roundLive || !Alive(bot) || bot.TeamNum != 2) return false;
+        if (target == null || !target.IsValid || !Alive(target) || target.TeamNum != 2 || target.Slot == bot.Slot) return false;
+
+        var aliveTs = Utilities.GetPlayers()
+            .Where(x => x != null && x.IsValid && x.TeamNum == 2 && Alive(x))
+            .ToList();
+
+        ApplySuspectVote(bot, target, aliveTs);
+        return true;
+    }
+
+    private void ApplySuspectVote(CCSPlayerController voter, CCSPlayerController target, List<CCSPlayerController> aliveTs)
+    {
+        _suspectVotes[voter.Slot] = target.Slot;
 
         int needed = aliveTs.Count / 2 + 1;
         int votes = _suspectVotes.Values.Count(s => s == target.Slot);
 
-        foreach (var t in aliveTs)
-            t.PrintToChat($" {Green}[Game]{Default} {Yellow}{p.PlayerName}{Default} suspects {Yellow}{target.PlayerName}{Default} ({votes}/{needed}).");
+        foreach (var t in aliveTs.Where(x => !x.IsBot))
+            t.PrintToChat($" {Green}[Game]{Default} {Yellow}{voter.PlayerName}{Default} suspects {Yellow}{target.PlayerName}{Default} ({votes}/{needed}).");
 
         RecalculateSuspect(announce: true);
     }
@@ -1183,10 +1419,12 @@ public sealed class SleeperEngine
 
         if (announce && _markedSuspect != null)
         {
-            foreach (var t in aliveTs)
+            foreach (var t in aliveTs.Where(x => !x.IsBot))
                 t.PrintToChat($" {Red}[SUSPECT]{Default} {Yellow}{_markedSuspect.PlayerName}{Default} has majority suspicion — friendly-fire penalties against them are lifted!");
         }
     }
+
+    internal static string CleanPlaceName(string raw) => FormatPlaceName(raw);
 
     private static string FormatPlaceName(string raw)
     {
@@ -1207,6 +1445,11 @@ public sealed class SleeperEngine
     }
 
     // ---------- helpers ----------
+
+    internal static CCSPlayerPawn GetPawn(CCSPlayerController p) => P(p);
+    internal static bool IsAlive(CCSPlayerController p) => Alive(p);
+    internal static void PlayWorldSound(string sound) => EmitWorld(sound);
+    internal void LogDebug(string msg) => Log(msg);
 
     private static CCSPlayerPawn P(CCSPlayerController p)
     {
@@ -1257,7 +1500,6 @@ public sealed class SleeperEngine
         try { Server.PrintToConsole($"[Sleeper] {msg}"); } catch { }
     }
 
-    // Server console only. Never sent to player chat.
     private static void GearLog(CCSPlayerController p, string msg) => Log(msg);
 
     private void Gear(CCSPlayerController p)
@@ -1373,7 +1615,7 @@ public sealed class SleeperEngine
         _progress = 0;
         ReleaseDefuser(_mole, P(_mole));
         EmitWorld("c4.cleardefuse");
-        if (!string.IsNullOrEmpty(hud) && _mole != null) _mole.PrintToCenterHtml(hud);
+        if (!string.IsNullOrEmpty(hud) && _mole != null && !_mole.IsBot) _mole.PrintToCenterHtml(hud);
     }
 
     private static void EmitWorld(string sound)
