@@ -317,7 +317,7 @@ public sealed class SleeperBotAI
         {
             var pers = GetPersonality(bot);
             var mem = GetMemory(bot.Slot);
-            mem.HoldsFireOnBothSuspects = pers.Paranoia >= 0.65f;
+            mem.HoldsFireOnBothSuspects = true;
         }
 
         if (mole != null && mole.IsBot)
@@ -380,7 +380,7 @@ public sealed class SleeperBotAI
         }
     }
 
-public void TickPostRoundSleeperWin(float delta, float now)
+    public void TickPostRoundSleeperWin(float delta, float now)
     {
         var mole = _engine.Mole;
         if (mole == null || !mole.IsValid || !SleeperEngine.IsAlive(mole)) return;
@@ -1856,7 +1856,7 @@ public void TickPostRoundSleeperWin(float delta, float now)
                     if (dist > 1400f || MathF.Abs(bp.AbsOrigin.Z - tp.AbsOrigin.Z) > 180f) continue;
 
                     float diff = MathF.Abs(NormalizeYaw(YawTo(bp.AbsOrigin, tp.AbsOrigin) - GetYaw(bp)));
-                    if (diff > 22f) continue;
+                    if (diff > 35f) continue;
 
                     if (ShouldCtBotProtect(bot, t))
                     {
@@ -1870,7 +1870,7 @@ public void TickPostRoundSleeperWin(float delta, float now)
                 }
 
                 if (aimingProtected && bestProtectedDist <= bestHostileDist)
-                    LockBotFire(bot, 10);
+                    LockBotFire(bot, 15);
             }
             else if (mole != null && bot.Slot == mole.Slot)
             {
@@ -1884,11 +1884,25 @@ public void TickPostRoundSleeperWin(float delta, float now)
     {
         if (_engine.IsMoleWonRound && _engine.Mole != null && tTarget.Slot == _engine.Mole.Slot)
             return true;
-        if (_damagedCtSlots.Contains(tTarget.Slot)) return false;
+
         var mem = GetMemory(ctBot.Slot);
-        if (mem.BelievedSleeperSlot == tTarget.Slot) return true;
-        if (mem.HoldsFireOnBothSuspects && mem.IntelSuspectSlots.Contains(tTarget.Slot) && !mem.ClearedPlainSlots.Contains(tTarget.Slot))
+
+        // Always protect the player we believe is the real Sleeper
+        if (mem.BelievedSleeperSlot == tTarget.Slot)
             return true;
+
+        // Protect both !intel suspects until one is explicitly cleared (plain gloves / wrong drone location)
+        if (mem.HoldsFireOnBothSuspects &&
+            mem.IntelSuspectSlots.Contains(tTarget.Slot) &&
+            !mem.ClearedPlainSlots.Contains(tTarget.Slot))
+        {
+            return true;
+        }
+
+        // Only shoot a non-suspect T who actually damaged a CT
+        if (_damagedCtSlots.Contains(tTarget.Slot))
+            return false;
+
         return false;
     }
 
