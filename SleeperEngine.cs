@@ -177,8 +177,9 @@ public sealed class SleeperEngine
 
         VirtualFunctions.CBaseEntity_TakeDamageOldFunc.Hook(OnTakeDamagePre, HookMode.Pre);
 
+// Keep every player's name visible across both teams
         Server.ExecuteCommand("mp_radar_showall 1");
-        _host.AddTimer(0.2f, ForceNamesVisible, TimerFlags.REPEAT);
+        _host.AddTimer(0.1f, ForceNamesVisible, TimerFlags.REPEAT);
     }
 
     public void Unload()
@@ -189,6 +190,10 @@ public sealed class SleeperEngine
         RemoveSuspectGlow();
     }
 
+// ---------- cross-team name visibility ----------
+
+    // The overhead nameplate is driven by m_bSpottedByMask (one bit per viewer player index),
+    // not by m_bSpotted alone, so both are forced repeatedly for every live pawn.
     private void ForceNamesVisible()
     {
         foreach (var p in Utilities.GetPlayers())
@@ -196,18 +201,51 @@ public sealed class SleeperEngine
             if (p == null || !p.IsValid) continue;
             var pawn = P(p);
             if (pawn == null || !pawn.IsValid || pawn.Health <= 0) continue;
+            ForceSpot(pawn);
+        }
+    }
 
-            try
+    private static void ForceSpot(CCSPlayerPawn pawn)
+    {
+        try
+        {
+            var st = pawn.EntitySpottedState;
+            if (st == null) return;
+
+            if (!st.Spotted) st.Spotted = true;
+
+            var prop = st.GetType().GetProperty("SpottedByMask");
+            if (prop != null && prop.CanWrite)
             {
-                var spotted = pawn.EntitySpottedState;
-                if (spotted != null && !spotted.Spotted)
+                var t = prop.PropertyType;
+
+                if (t == typeof(uint))
                 {
-                    spotted.Spotted = true;
-                    Dirty(pawn, "CBaseEntity", "m_entitySpottedState");
+                    prop.SetValue(st, uint.MaxValue);
+                }
+                else if (t == typeof(ulong))
+                {
+                    prop.SetValue(st, ulong.MaxValue);
+                }
+                else if (t == typeof(int))
+                {
+                    prop.SetValue(st, -1);
+                }
+                else if (t.IsArray && prop.GetValue(st) is Array arr)
+                {
+                    var et = arr.GetType().GetElementType();
+                    for (int i = 0; i < arr.Length; i++)
+                    {
+                        if (et == typeof(ulong)) arr.SetValue(ulong.MaxValue, i);
+                        else if (et == typeof(uint)) arr.SetValue(uint.MaxValue, i);
+                        else arr.SetValue(-1, i);
+                    }
                 }
             }
-            catch { }
+
+            Dirty(pawn, "CBaseEntity", "m_entitySpottedState");
         }
+        catch { }
     }
 
     private static void ApplyMatchRules()
