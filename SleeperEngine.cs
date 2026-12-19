@@ -37,6 +37,7 @@ public sealed class SleeperEngine
     private bool _roundLive;
     private bool _sleeperDefused;
     private bool _roundEnded;
+    private bool _bombDistributed;
     private int _ctScoreAtWin = -1;
     private int _sleeperCtBonus;
     private int _bonusGamePhase = -1;
@@ -54,6 +55,9 @@ public sealed class SleeperEngine
     private float _jamUntil;
     private readonly Dictionary<int, int> _suspectVotes = new();
     private CCSPlayerController _markedSuspect;
+
+    // Track players who received Sleeper gloves so we cleanly restore their hands next round
+    private readonly HashSet<int> _gloveStyledSlots = new();
 
     public SleeperMode Mode => _mode;
     public SleeperMode? PendingMode => _pendingMode;
@@ -189,6 +193,7 @@ public sealed class SleeperEngine
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _sleeperDefused = false;
         _roundEnded = false;
+        _bombDistributed = false;
         _ctScoreAtWin = -1;
         _moleWonRound = false;
         _winPanelHtml = null;
@@ -201,8 +206,13 @@ public sealed class SleeperEngine
         _markedSuspect = null;
         _infections = 0; _assignTries = 0; _roundLive = true;
 
+        // Restore hands/gloves for anyone who wore Sleeper gloves in a previous round
+        ResetAllStyledGloves();
+
         _bots?.OnRoundStart(rules?.WarmupPeriod ?? false);
 
+        // Give C4 fairly across all alive Ts (bots included) right after round start spawns settle
+        _host.AddTimer(0.35f, DistributeBombFairly);
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
         if (_mode == SleeperMode.Infected && _cfg.IntelEnabled)
             _host.AddTimer(_cfg.RevealDelay + _cfg.IntelDelay, SendIntel);
@@ -212,6 +222,7 @@ public sealed class SleeperEngine
 
     private HookResult OnFreezeEnd(EventRoundFreezeEnd e, GameEventInfo info)
     {
+        if (!_bombDistributed) DistributeBombFairly();
         _bots?.OnFreezeEnd();
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
         return HookResult.Continue;
@@ -221,6 +232,59 @@ public sealed class SleeperEngine
     {
         _bots?.OnBombPlanted();
         return HookResult.Continue;
+    }
+
+    // Allows bots to spawn with the bomb at the same fair rate as human players
+    private void DistributeBombFairly()
+    {
+        if (!_roundLive || _bombDistributed) return;
+
+        var rules = Utilities.GetGameRules();
+        if (rules != null && rules.WarmupPeriod) return;
+
+        var aliveTs = Utilities.GetPlayers()
+            .Where(p => p != null && p.IsValid && p.TeamNum == 2 && Alive(p))
+            .ToList();
+        if (aliveTs.Count == 0) return;
+
+        // Find current C4 carrier
+        CCSPlayerController currentCarrier = null;
+        CBasePlayerWeapon currentC4 = null;
+
+        foreach (var t in aliveTs)
+        {
+            var weapons = P(t)?.WeaponServices?.MyWeapons;
+            if (weapons == null) continue;
+            foreach (var handle in weapons)
+            {
+                var w = handle?.Value;
+                if (w != null && w.IsValid && string.Equals(w.DesignerName, "weapon_c4", StringComparison.OrdinalIgnoreCase))
+                {
+                    currentCarrier = t;
+                    currentC4 = w;
+                    break;
+                }
+            }
+            if (currentC4 != null) break;
+        }
+
+        if (currentC4 == null || currentCarrier == null) return;
+
+        _bombDistributed = true;
+
+        var target = aliveTs[Random.Shared.Next(aliveTs.Count)];
+        if (target.Slot == currentCarrier.Slot) return;
+
+        try
+        {
+            currentC4.Remove();
+            target.GiveNamedItem("weapon_c4");
+            Log($"Bomb fairly assigned on spawn to {target.PlayerName} (bot={target.IsBot})");
+        }
+        catch (Exception ex)
+        {
+            Log($"DistributeBombFairly FAILED: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private void AssignRoles()
@@ -1036,7 +1100,15 @@ public sealed class SleeperEngine
         if (p == null) return HookResult.Continue;
         _host.AddTimer(0.25f, () =>
         {
-            if (_mole != null && p.IsValid && p.Slot == _mole.Slot) Gear(p);
+            if (p == null || !p.IsValid || !Alive(p)) return;
+            if (_mole != null && p.Slot == _mole.Slot)
+            {
+                Gear(p);
+            }
+            else if (_gloveStyledSlots.Contains(p.Slot))
+            {
+                ResetGloves(p);
+            }
         });
         return HookResult.Continue;
     }
@@ -1069,6 +1141,7 @@ public sealed class SleeperEngine
         if (e.Userid == null) return HookResult.Continue;
         int slot = e.Userid.Slot;
         _bots?.OnDisconnect(slot);
+        _gloveStyledSlots.Remove(slot);
 
         if (_mole != null && slot == _mole.Slot) _mole = null;
         if (_nextMole != null && slot == _nextMole.Slot) _nextMole = null;
@@ -1583,6 +1656,8 @@ public sealed class SleeperEngine
 
         TrySet(() => item.Initialized = true);
 
+        _gloveStyledSlots.Add(p.Slot);
+
         if (_guidelinesBlocked)
             GearLog(p, "gloves need blocked item fields. Set \"FollowCS2ServerGuidelines\": false in addons/counterstrikesharp/configs/core.json and restart.");
         GearLog(p, $"gloves set: def {gloveDefIndex}, paint {glovePaintKit}, paintAttrOk={!_setAttrBroken}");
@@ -1594,10 +1669,50 @@ public sealed class SleeperEngine
         _host.AddTimer(0.2f, () =>
         {
             if (p == null || !p.IsValid || !Alive(p)) return;
+            if (_mole == null || p.Slot != _mole.Slot) return;
             var pw = P(p);
             if (pw == null || !pw.IsValid) return;
             pw.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},1");
         });
+    }
+
+    private void ResetAllStyledGloves()
+    {
+        if (_gloveStyledSlots.Count == 0) return;
+        foreach (var slot in _gloveStyledSlots.ToList())
+        {
+            var p = Utilities.GetPlayers().FirstOrDefault(x => x != null && x.IsValid && x.Slot == slot);
+            if (p != null) ResetGloves(p);
+        }
+    }
+
+    private void ResetGloves(CCSPlayerController p)
+    {
+        _gloveStyledSlots.Remove(p.Slot);
+        var pawn = P(p);
+        if (pawn == null || !pawn.IsValid) return;
+
+        try
+        {
+            var item = pawn.EconGloves;
+            item.NetworkedDynamicAttributes.Attributes.RemoveAll();
+            item.AttributeList.Attributes.RemoveAll();
+            item.ItemDefinitionIndex = 0;
+            TrySet(() => item.ItemID = 0);
+            TrySet(() => item.ItemIDLow = 0);
+            TrySet(() => item.ItemIDHigh = 0);
+            TrySet(() => item.EntityQuality = 0);
+            TrySet(() => item.Initialized = false);
+
+            unchecked { pawn.EconGlovesChanged++; }
+            Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
+            Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
+            pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},0");
+        }
+        catch (Exception ex)
+        {
+            Log($"ResetGloves FAILED for {p.PlayerName}: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private static (ushort defIndex, int paintKit) ResolveRedGloves(string configured)
