@@ -47,6 +47,10 @@ public sealed class SleeperEngine
     private bool _sleeperDefused;
     private bool _roundEnded;
     private bool _bombDistributed;
+
+    // Plant diagnostics: which slots hold a C4 the plugin re-created (fair distribution or steal)
+    private readonly HashSet<int> _c4Recreated = new();
+    private readonly Dictionary<int, float> _plantDiagAt = new();
     private int _ctScoreAtWin = -1;
     private int _sleeperCtBonus;
     private int _bonusGamePhase = -1;
@@ -477,6 +481,7 @@ public sealed class SleeperEngine
         _sleeperDefused = false;
         _roundEnded = false;
         _bombDistributed = false;
+        _c4Recreated.Clear();
         _ctScoreAtWin = -1;
         _moleWonRound = false;
         _winPanelHtml = null;
@@ -575,6 +580,7 @@ public sealed class SleeperEngine
         {
             currentCarrier.RemoveItemByDesignerName("weapon_c4");
             int targetSlot = target.Slot;
+            _c4Recreated.Add(targetSlot);
             Server.NextFrame(() =>
             {
                 if (!_roundLive) return;
@@ -700,6 +706,7 @@ public sealed class SleeperEngine
         {
             carrier.RemoveItemByDesignerName("weapon_c4");
             int sleeperSlot = sleeper.Slot;
+            _c4Recreated.Add(sleeperSlot);
             Server.NextFrame(() =>
             {
                 if (!_roundLive) return;
@@ -739,9 +746,51 @@ public sealed class SleeperEngine
         if (!_roundLive) return;
         var bomb = Utilities.FindAllEntitiesByDesignerName<CBaseEntity>("planted_c4").FirstOrDefault();
 
+        LogPlantDiag(now);
         _bots?.OnTick(delta, bomb);
         TickMole(delta, bomb);
         if (_cfg.DecoyEnabled) TickDecoy(delta, bomb);
+    }
+
+    // Logs the state of any human T holding attack with the C4 out. Slot numbers only, no names or roles.
+    private static string ReadProp(object o, string name)
+    {
+        try
+        {
+            var pi = o.GetType().GetProperty(name);
+            return pi == null ? "n/a" : (pi.GetValue(o)?.ToString() ?? "null");
+        }
+        catch { return "err"; }
+    }
+
+    private void LogPlantDiag(float now)
+    {
+        if (!DebugLogging) return;
+        try
+        {
+            foreach (var p in Utilities.GetPlayers())
+            {
+                if (p == null || !p.IsValid || p.IsBot || p.TeamNum != 2 || !Alive(p)) continue;
+                if ((p.Buttons & PlayerButtons.Attack) == 0) continue;
+
+                var pawn = P(p);
+                if (pawn == null || !pawn.IsValid) continue;
+
+                var active = pawn.WeaponServices?.ActiveWeapon?.Value;
+                if (active == null || !string.Equals(active.DesignerName, "weapon_c4", StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (_plantDiagAt.TryGetValue(p.Slot, out var last) && now - last < 0.5f) continue;
+                _plantDiagAt[p.Slot] = now;
+
+                var rules = Utilities.GetGameRules();
+                Log($"plant try: slot={p.Slot} inBombZone={ReadProp(pawn, "InBombZone")} " +
+                    $"onGround={(pawn.Flags & (uint)PlayerFlags.FL_ONGROUND) != 0} ducking={(pawn.Flags & (uint)PlayerFlags.FL_DUCKING) != 0} " +
+                    $"isDefusing={ReadProp(pawn, "IsDefusing")} velMod={pawn.VelocityModifier:0.00} " +
+                    $"c4Recreated={_c4Recreated.Contains(p.Slot)} " +
+                    $"rulesPlanted={rules?.BombPlanted} rulesDefused={rules?.BombDefused} totalRounds={rules?.TotalRoundsPlayed}");
+            }
+        }
+        catch { }
     }
 
     private bool IsHoldingUse(CCSPlayerController p)
