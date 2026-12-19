@@ -29,6 +29,7 @@ public sealed class SleeperEngine
     private readonly Dictionary<int, SleeperMode> _modeVotes = new();
 
     private CCSPlayerController _mole;
+    private CCSPlayerController _gameMole;   // the sleeper for the whole game; survives deaths and rounds
     private CCSPlayerController _nextMole;
     private CCSPlayerController _decoy;
     private ulong _lastMoleId;
@@ -64,6 +65,15 @@ public sealed class SleeperEngine
     private readonly Dictionary<int, int> _suspectVotes = new();
     private CCSPlayerController _markedSuspect;
 
+    // T spawn protection: Ts cannot damage each other for this long after buy time ends
+    private const float TImmunitySeconds = 30f;
+    private float _tImmuneUntil;
+
+    // Glow on the suspected T, visible to Terrorists only
+    private CDynamicProp _glowRelay;
+    private CDynamicProp _glowProp;
+    private int _glowSlot = -1;
+
     public SleeperMode Mode => _mode;
     public SleeperMode? PendingMode => _pendingMode;
 
@@ -94,6 +104,7 @@ public sealed class SleeperEngine
         _bots = new SleeperBotAI(_host, this, _cfg);
 
         ApplyNoTeamkillKick();
+        ApplyMatchRules();
 
         // Diagnostic entity spawn logger for CopyExistingEntity crashes
         _host.RegisterListener<Listeners.OnEntitySpawned>(ent =>
@@ -134,6 +145,116 @@ public sealed class SleeperEngine
         _host.AddCommand("mode", "Show or set the ruleset (Admin). !mode infection", CmdMode);
         _host.AddCommand("vote", "Vote on the next match's ruleset. !vote standard | !vote infection", CmdVote);
         _host.AddCommand("forcemode", "Force the ruleset (Admin). !forcemode standard | infection", CmdForceMode);
+
+        VirtualFunctions.CBaseEntity_TakeDamageOldFunc.Hook(OnTakeDamagePre, HookMode.Pre);
+    }
+
+    // Call from the plugin's Unload so a hot reload does not stack hooks or leave glow entities behind
+    public void Unload()
+    {
+        try { VirtualFunctions.CBaseEntity_TakeDamageOldFunc.Unhook(OnTakeDamagePre, HookMode.Pre); } catch { }
+        RemoveSuspectGlow();
+    }
+
+    // ---------- match length ----------
+
+    // 3 rounds, no halftime (the sleeper stays on T all game), no overtime.
+    // Re-applied every round because the gamemode config reloads on map change.
+    private static void ApplyMatchRules()
+    {
+        Server.ExecuteCommand("mp_maxrounds 3");
+        Server.ExecuteCommand("mp_halftime 0");
+        Server.ExecuteCommand("mp_overtime_enable 0");
+        Server.ExecuteCommand("mp_match_can_clinch 1");
+    }
+
+    // ---------- T spawn protection ----------
+
+    // Blocks T-on-T damage until the protection window closes, so the sleeper cannot wipe the team early.
+    // Self damage and damage from CTs are untouched.
+    private HookResult OnTakeDamagePre(DynamicHook hook)
+    {
+        try
+        {
+            if (!_roundLive || Server.CurrentTime >= _tImmuneUntil) return HookResult.Continue;
+
+            var victimEnt = hook.GetParam<CEntityInstance>(0);
+            var info = hook.GetParam<CTakeDamageInfo>(1);
+            var attackerEnt = info?.Attacker.Value;
+            if (victimEnt == null || attackerEnt == null) return HookResult.Continue;
+            if (victimEnt.DesignerName != "player" || attackerEnt.DesignerName != "player") return HookResult.Continue;
+
+            var victim = new CCSPlayerPawn(victimEnt.Handle);
+            var attacker = new CCSPlayerPawn(attackerEnt.Handle);
+            if (victim.Index == attacker.Index) return HookResult.Continue;
+
+            if (victim.TeamNum == 2 && attacker.TeamNum == 2) return HookResult.Handled;
+        }
+        catch { }
+        return HookResult.Continue;
+    }
+
+    // ---------- suspect glow ----------
+
+    private void RemoveSuspectGlow()
+    {
+        try { if (_glowProp != null && _glowProp.IsValid) _glowProp.Remove(); } catch { }
+        try { if (_glowRelay != null && _glowRelay.IsValid) _glowRelay.Remove(); } catch { }
+        _glowProp = null;
+        _glowRelay = null;
+        _glowSlot = -1;
+    }
+
+    // Outlines the majority-suspected T through walls. GlowTeam = 2 means only Terrorists see it.
+    private void RefreshSuspectGlow()
+    {
+        try
+        {
+            var target = _markedSuspect;
+            if (!_roundLive || target == null || !target.IsValid || target.TeamNum != 2 || !Alive(target))
+            {
+                RemoveSuspectGlow();
+                return;
+            }
+
+            if (_glowSlot == target.Slot && _glowProp != null && _glowProp.IsValid) return;
+            RemoveSuspectGlow();
+
+            var pawn = P(target);
+            if (pawn == null || !pawn.IsValid) return;
+
+            string model = pawn.CBodyComponent?.SceneNode?.GetSkeletonInstance()?.ModelState?.ModelName;
+            if (string.IsNullOrEmpty(model)) return;
+
+            var relay = Utilities.CreateEntityByName<CDynamicProp>("prop_dynamic");
+            var prop = Utilities.CreateEntityByName<CDynamicProp>("prop_dynamic");
+            if (relay == null || prop == null) return;
+
+            relay.Spawnflags = 256u;
+            relay.RenderMode = RenderMode_t.kRenderNone;
+            relay.SetModel(model);
+            relay.DispatchSpawn();
+            relay.AcceptInput("FollowEntity", pawn, relay, "!activator");
+
+            prop.Spawnflags = 256u;
+            prop.Render = System.Drawing.Color.FromArgb(1, 255, 255, 255);
+            prop.SetModel(model);
+            prop.DispatchSpawn();
+            prop.Glow.GlowColorOverride = System.Drawing.Color.FromArgb(255, 255, 40, 40);
+            prop.Glow.GlowRange = 5000;
+            prop.Glow.GlowTeam = 2;
+            prop.Glow.GlowType = 3;
+            prop.AcceptInput("FollowEntity", relay, prop, "!activator");
+
+            _glowRelay = relay;
+            _glowProp = prop;
+            _glowSlot = target.Slot;
+        }
+        catch (Exception ex)
+        {
+            Log($"suspect glow FAILED: {ex.GetType().Name}: {ex.Message}");
+            RemoveSuspectGlow();
+        }
     }
 
     // ---------- no teamkill kicks ----------
@@ -209,6 +330,7 @@ public sealed class SleeperEngine
 
     private HookResult OnMatchEnd(EventCsWinPanelMatch e, GameEventInfo info)
     {
+        _gameMole = null;
         StartModeVote();
         return HookResult.Continue;
     }
@@ -327,6 +449,7 @@ public sealed class SleeperEngine
     private HookResult OnRoundStart(EventRoundStart e, GameEventInfo info)
     {
         ApplyNoTeamkillKick();
+        ApplyMatchRules();
         RestoreMaskedMoleName();
         CancelModeVote();
 
@@ -363,7 +486,15 @@ public sealed class SleeperEngine
         _jamUntil = 0f;
         _suspectVotes.Clear();
         _markedSuspect = null;
+        RemoveSuspectGlow();
         _infections = 0; _assignTries = 0; _roundLive = true;
+
+        // New game (round counter back at 0, or warmup): the sleeper gets re-rolled
+        if (rules == null || rules.WarmupPeriod || rules.TotalRoundsPlayed == 0)
+            _gameMole = null;
+
+        // Ts are protected from each other from round start until 30s after buy time ends
+        _tImmuneUntil = (rules?.WarmupPeriod ?? false) ? 0f : float.MaxValue;
 
         _bots?.OnRoundStart(rules?.WarmupPeriod ?? false);
 
@@ -380,6 +511,14 @@ public sealed class SleeperEngine
     {
         if (!_bombDistributed) DistributeBombFairly();
         _bots?.OnFreezeEnd();
+
+        var feRules = Utilities.GetGameRules();
+        if (feRules == null || !feRules.WarmupPeriod)
+        {
+            _tImmuneUntil = Server.CurrentTime + TImmunitySeconds;
+            foreach (var t in Utilities.GetPlayers().Where(x => x != null && x.IsValid && !x.IsBot && x.TeamNum == 2))
+                t.PrintToChat($" {Green}[Game]{Default} Spawn protection: Terrorists cannot damage each other for {TImmunitySeconds:0}s.");
+        }
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
         return HookResult.Continue;
     }
@@ -464,29 +603,25 @@ public sealed class SleeperEngine
         }
         _assignTries = 0;
 
-        var carried = _nextMole != null && _streak > 0 && _streak < _cfg.MaxStreak
-            ? ts.FirstOrDefault(p => p.Slot == _nextMole.Slot)
-            : null;
+        // The sleeper is picked once per game and keeps the role through deaths and rounds.
+        // A new one is only picked at game start, or if the old one left or changed team.
+        CCSPlayerController persistent = null;
+        if (_gameMole != null && _gameMole.IsValid)
+            persistent = ts.FirstOrDefault(p => p.Slot == _gameMole.Slot);
 
-        if (carried != null)
+        if (persistent != null)
         {
-            _mole = carried;
+            _mole = persistent;
         }
         else
         {
             _streak = 0;
-            if (Random.Shared.NextDouble() < _cfg.NoMoleChance)
-            {
-                _rolesAssigned = true;
-                _bots?.OnRolesAssigned(null, null, _intelSuspects);
-                return;
-            }
             var pool = ts.Count > 1 ? ts.Where(p => p.SteamID != _lastMoleId || p.IsBot).ToList() : ts;
             if (pool.Count == 0) pool = ts;
             _mole = pool[Random.Shared.Next(pool.Count)];
+            _gameMole = _mole;
+            _lastMoleId = _mole.SteamID;
         }
-
-        _lastMoleId = _mole.SteamID;
 
         if (!_mole.IsBot)
         {
@@ -1248,6 +1383,7 @@ public sealed class SleeperEngine
                 _suspectVotes.Remove(key);
             if (wasMarkedSuspect) _markedSuspect = null;
             RecalculateSuspect(announce: false);
+            RefreshSuspectGlow();
         }
 
         if (_decoy != null && victim.Slot == _decoy.Slot) _decoy = null;
@@ -1269,6 +1405,7 @@ public sealed class SleeperEngine
                 {
                     if (!_roundLive || !Alive(killer) || killer.TeamNum != 2) return;
                     _mole = killer;
+                    _gameMole = killer;
                     _infections++;
                     _bots?.OnMoleInfected(killer);
                     if (!killer.IsBot)
@@ -1292,6 +1429,7 @@ public sealed class SleeperEngine
         _roundEnded = true;
         _roundGen++;
         _bots?.OnRoundEnd();
+        RemoveSuspectGlow();
 
         if (_sleeperCtBonus > 0 && !_sleeperDefused)
         {
@@ -1316,6 +1454,7 @@ public sealed class SleeperEngine
         _bots?.OnDisconnect(slot);
 
         if (_mole != null && slot == _mole.Slot) _mole = null;
+        if (_gameMole != null && slot == _gameMole.Slot) _gameMole = null;
         if (_nextMole != null && slot == _nextMole.Slot) _nextMole = null;
         if (_decoy != null && slot == _decoy.Slot) _decoy = null;
         if (_maskedMole != null && slot == _maskedMole.Slot) { _maskedMole = null; _maskedMoleOriginalName = null; }
@@ -1326,6 +1465,7 @@ public sealed class SleeperEngine
             _suspectVotes.Remove(key);
         if (_markedSuspect != null && slot == _markedSuspect.Slot) _markedSuspect = null;
         RecalculateSuspect(announce: false);
+        RefreshSuspectGlow();
 
         return HookResult.Continue;
     }
@@ -1650,6 +1790,7 @@ public sealed class SleeperEngine
         if (aliveTs.Count < 2)
         {
             _markedSuspect = null;
+            RefreshSuspectGlow();
             return;
         }
 
@@ -1670,6 +1811,7 @@ public sealed class SleeperEngine
         if (nextSuspect?.Slot == _markedSuspect?.Slot) return;
 
         _markedSuspect = nextSuspect;
+        RefreshSuspectGlow();
 
         if (announce && _markedSuspect != null)
         {
