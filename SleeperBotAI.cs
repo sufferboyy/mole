@@ -1,3 +1,4 @@
+using System.Text;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Entities.Constants;
@@ -60,7 +61,6 @@ public sealed class SleeperBotAI
     private bool _tGloveCalloutDone;
     private bool _ctGloveCalloutDone;
     private readonly HashSet<int> _tHoverCalloutSlots = new();
-    private readonly HashSet<int> _ctClearedCalloutSlots = new();
     private readonly Dictionary<(int obsSlot, int targetSlot), float> _lastActiveHoverAt = new();
 
     // Vote pacing & anti-chainkill guards
@@ -103,22 +103,10 @@ public sealed class SleeperBotAI
     private readonly HashSet<int> _damagedCtSlots = new();
     private readonly Dictionary<int, (int killerSlot, float time)> _pendingBotKills = new();
     private float _nextTeamJamAllowedCheck;
-    private bool _ctMeetSentThisRound;
-    private bool _ctMeetInFlight;
-    private float _ctNextMeetTry;
-    private string _activeMeetLocation;
-    private Vector _activeMeetPos;
-    private float _activeMeetUntil;
-    private int _ctMeetResponderSlot = -1;
-    private int _ctMeetBackupSlot = -1;
-    private readonly List<Vector> _ctMeetPath = new();
-    private float _ctMeetNextPathTime;
-    private readonly List<Vector> _ctMeetBackupPath = new();
-    private float _ctMeetBackupNextPathTime;
-    private readonly HashSet<int> _ctMeetArrivedTs = new();
 
-    // Recipient bot state (CT bots never read this)
+    // Recipient bot state (CT bots never read or respond to !meet)
     private int _recipientMeetSlot = -1;
+    private string _recipientMeetLocation;
     private Vector _recipientMeetPos;
     private float _recipientMeetUntil;
     private float _recipientMeetArrivedAt = -1f;
@@ -137,6 +125,22 @@ public sealed class SleeperBotAI
 
     // Stuck-detection per bot slot
     private readonly Dictionary<int, StuckState> _stuck = new();
+
+    private static readonly Dictionary<string, string> CalloutAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["a"] = "Bombsite A", ["a site"] = "Bombsite A", ["site a"] = "Bombsite A", ["bombsite a"] = "Bombsite A",
+        ["b"] = "Bombsite B", ["b site"] = "Bombsite B", ["site b"] = "Bombsite B", ["bombsite b"] = "Bombsite B",
+        ["mid"] = "Middle", ["middle"] = "Middle", ["mid doors"] = "Mid Doors",
+        ["long"] = "Long Doors", ["a long"] = "Long Doors", ["long a"] = "Long Doors", ["long doors"] = "Long Doors",
+        ["cat"] = "Catwalk", ["catwalk"] = "Catwalk", ["short"] = "Short", ["a short"] = "Short",
+        ["tuns"] = "Upper Tunnel", ["tunnels"] = "Upper Tunnel", ["upper tuns"] = "Upper Tunnel", ["upper tunnel"] = "Upper Tunnel",
+        ["lower tuns"] = "Lower Tunnel", ["lower tunnel"] = "Lower Tunnel",
+        ["ct"] = "CT Spawn", ["ct spawn"] = "CT Spawn", ["t"] = "T Spawn", ["t spawn"] = "T Spawn",
+        ["apps"] = "Apartments", ["apts"] = "Apartments", ["apartments"] = "Apartments",
+        ["palace"] = "Palace", ["ramp"] = "Ramp", ["pit"] = "Pit", ["goose"] = "Goose",
+        ["banana"] = "Banana", ["arch"] = "Arch", ["library"] = "Library", ["connector"] = "Connector",
+        ["window"] = "Window", ["kitchen"] = "Kitchen", ["market"] = "Market", ["underpass"] = "Underpass"
+    };
 
     private sealed class BotPersonality
     {
@@ -244,7 +248,6 @@ public sealed class SleeperBotAI
         _tGloveCalloutDone = false;
         _ctGloveCalloutDone = false;
         _tHoverCalloutSlots.Clear();
-        _ctClearedCalloutSlots.Clear();
         _lastActiveHoverAt.Clear();
 
         _voteCycleId = 0;
@@ -279,20 +282,8 @@ public sealed class SleeperBotAI
         _decoyNextPathTime = 0f;
 
         _nextTeamJamAllowedCheck = float.MaxValue;
-        _ctMeetSentThisRound = false;
-        _ctMeetInFlight = false;
-        _ctNextMeetTry = float.MaxValue;
-        _activeMeetLocation = null;
-        _activeMeetPos = null;
-        _activeMeetUntil = 0f;
-        _ctMeetResponderSlot = -1;
-        _ctMeetBackupSlot = -1;
-        _ctMeetPath.Clear();
-        _ctMeetNextPathTime = 0f;
-        _ctMeetBackupPath.Clear();
-        _ctMeetBackupNextPathTime = 0f;
-        _ctMeetArrivedTs.Clear();
         _recipientMeetSlot = -1;
+        _recipientMeetLocation = null;
         _recipientMeetPos = null;
         _recipientMeetUntil = 0f;
         _recipientMeetArrivedAt = -1f;
@@ -318,7 +309,6 @@ public sealed class SleeperBotAI
         _carrierSpawnPos = null;
         _nextTeamJamAllowedCheck = _livePlayStartTime + 12.0f + (float)Random.Shared.NextDouble() * 8.0f;
         _sleeperStealReadyAt = _livePlayStartTime + 14.0f + (float)Random.Shared.NextDouble() * 14.0f;
-        _ctNextMeetTry = _livePlayStartTime + 8.0f + (float)Random.Shared.NextDouble() * 8.0f;
 
         if (_rolesReady)
             InitBotTimers(_livePlayStartTime);
@@ -330,8 +320,6 @@ public sealed class SleeperBotAI
         _freezeActive = true;
         _sleeperPath.Clear();
         _decoyPath.Clear();
-        _ctMeetPath.Clear();
-        _ctMeetBackupPath.Clear();
         ReleaseAllBotUse();
         CancelCtTakeoverDefuse();
     }
@@ -344,10 +332,12 @@ public sealed class SleeperBotAI
         _pendingBotKills.Remove(slot);
         _damagedCtSlots.Remove(slot);
         _lastPlayerNode.Remove(slot);
-        _ctMeetArrivedTs.Remove(slot);
-        if (_ctMeetResponderSlot == slot) _ctMeetResponderSlot = -1;
-        if (_ctMeetBackupSlot == slot) _ctMeetBackupSlot = -1;
-        if (_recipientMeetSlot == slot) { _recipientMeetSlot = -1; _recipientMeetPos = null; }
+        if (_recipientMeetSlot == slot)
+        {
+            _recipientMeetSlot = -1;
+            _recipientMeetLocation = null;
+            _recipientMeetPos = null;
+        }
         if (_ctTakeoverDefuserSlot == slot) CancelCtTakeoverDefuse();
     }
 
@@ -367,7 +357,6 @@ public sealed class SleeperBotAI
         {
             if (_livePlayStartTime <= 0f) _livePlayStartTime = Server.CurrentTime;
             InitBotTimers(_livePlayStartTime);
-            _ctNextMeetTry = _livePlayStartTime + 8.0f + (float)Random.Shared.NextDouble() * 8.0f;
         }
     }
 
@@ -684,61 +673,23 @@ public sealed class SleeperBotAI
         if (jammed) return;
 
         var now = Server.CurrentTime;
-        _ctMeetSentThisRound = true;
-        _activeMeetLocation = location;
-        _activeMeetUntil = now + 35f;
-        _ctMeetArrivedTs.Clear();
-        _ctMeetPath.Clear();
-        _ctMeetNextPathTime = 0f;
-        _ctMeetBackupPath.Clear();
-        _ctMeetBackupNextPathTime = 0f;
+        if (recipient == null || !recipient.IsValid || !recipient.IsBot || !SleeperEngine.IsAlive(recipient))
+            return;
 
-        if (!TryResolveLocation(location, out _activeMeetPos))
-        {
-            if (sender != null && sender.IsBot && SleeperEngine.GetPawn(sender)?.AbsOrigin is Vector sp)
-                _activeMeetPos = new Vector(sp.X, sp.Y, sp.Z);
-            else
-                _activeMeetPos = null;
-        }
+        _recipientMeetSlot = recipient.Slot;
+        _recipientMeetLocation = location;
+        _recipientMeetUntil = now + 40f;
+        _recipientMeetArrivedAt = -1f;
 
-        // Assign 1-2 CT bots to hold the rendezvous point
-        var ctBots = GetValidPlayers().Where(p => p.IsBot && p.TeamNum == 3 && SleeperEngine.IsAlive(p)).ToList();
-        if (_activeMeetPos != null && ctBots.Count > 0)
-        {
-            var primary = (sender != null && sender.IsBot && ctBots.Any(b => b.Slot == sender.Slot))
-                ? sender
-                : ctBots.OrderBy(b => Dist2D(SleeperEngine.GetPawn(b)?.AbsOrigin ?? _activeMeetPos, _activeMeetPos)).First();
-            _ctMeetResponderSlot = primary.Slot;
-
-            var backup = ctBots.Where(b => b.Slot != primary.Slot)
-                .OrderBy(b => Dist2D(SleeperEngine.GetPawn(b)?.AbsOrigin ?? _activeMeetPos, _activeMeetPos))
-                .FirstOrDefault();
-            _ctMeetBackupSlot = ctBots.Count >= 3 && backup != null ? backup.Slot : -1;
-
-            if (sender != null && !sender.IsBot)
-            {
-                ScheduleTeamChat(primary, 0.8f, 2.0f, $"copy heading to {location.ToLowerInvariant()}",
-                    isCommand: false, stillValid: () => _engine.IsRoundLive && !_freezeActive && !_bombPlanted);
-            }
-        }
+        if (TryResolveLocation(location, out var resolved))
+            _recipientMeetPos = resolved;
         else
-        {
-            _ctMeetResponderSlot = -1;
-            _ctMeetBackupSlot = -1;
-        }
+            _recipientMeetPos = null;
 
-        // Route whichever bot received the message (Sleeper 80%, Decoy 20% misroute)
-        if (recipient != null && recipient.IsValid && recipient.IsBot && SleeperEngine.IsAlive(recipient) && _activeMeetPos != null)
-        {
-            _recipientMeetSlot = recipient.Slot;
-            _recipientMeetPos = new Vector(_activeMeetPos.X, _activeMeetPos.Y, _activeMeetPos.Z);
-            _recipientMeetUntil = now + 35f;
-            _recipientMeetArrivedAt = -1f;
-            _sleeperPath.Clear();
-            _sleeperNextPathTime = 0f;
-            _decoyPath.Clear();
-            _decoyNextPathTime = 0f;
-        }
+        _sleeperPath.Clear();
+        _sleeperNextPathTime = 0f;
+        _decoyPath.Clear();
+        _decoyNextPathTime = 0f;
     }
 
     public void OnHumanSuspectVote(CCSPlayerController voter, CCSPlayerController target)
@@ -757,10 +708,12 @@ public sealed class SleeperBotAI
     {
         if (victim == null) return;
         _holdingUseSlots.Remove(victim.Slot);
-        _ctMeetArrivedTs.Remove(victim.Slot);
-        if (_ctMeetResponderSlot == victim.Slot) _ctMeetResponderSlot = -1;
-        if (_ctMeetBackupSlot == victim.Slot) _ctMeetBackupSlot = -1;
-        if (_recipientMeetSlot == victim.Slot) { _recipientMeetSlot = -1; _recipientMeetPos = null; }
+        if (_recipientMeetSlot == victim.Slot)
+        {
+            _recipientMeetSlot = -1;
+            _recipientMeetLocation = null;
+            _recipientMeetPos = null;
+        }
         if (_ctTakeoverDefuserSlot == victim.Slot) CancelCtTakeoverDefuse();
 
         foreach (var ct in GetValidPlayers().Where(p => p.IsBot && p.TeamNum == 3 && SleeperEngine.IsAlive(p)))
@@ -926,6 +879,9 @@ public sealed class SleeperBotAI
                 return;
             }
 
+            if (_recipientMeetSlot == bot.Slot && _recipientMeetPos == null && !string.IsNullOrWhiteSpace(_recipientMeetLocation) && now < _recipientMeetUntil)
+                TryResolveLocation(_recipientMeetLocation, out _recipientMeetPos);
+
             // Respond to CT !meet message if received
             if (_recipientMeetSlot == bot.Slot && _recipientMeetPos != null && now < _recipientMeetUntil)
             {
@@ -942,6 +898,7 @@ public sealed class SleeperBotAI
                     if (now - _recipientMeetArrivedAt >= 6.5f)
                     {
                         _recipientMeetPos = null;
+                        _recipientMeetLocation = null;
                         _recipientMeetSlot = -1;
                     }
                 }
@@ -1062,6 +1019,9 @@ public sealed class SleeperBotAI
             return;
         }
 
+        if (!_bombPlanted && _recipientMeetSlot == bot.Slot && _recipientMeetPos == null && !string.IsNullOrWhiteSpace(_recipientMeetLocation) && now < _recipientMeetUntil)
+            TryResolveLocation(_recipientMeetLocation, out _recipientMeetPos);
+
         // If Decoy accidentally received the 20% misrouted !meet message, act on it before plant
         if (!_bombPlanted && _recipientMeetSlot == bot.Slot && _recipientMeetPos != null && now < _recipientMeetUntil)
         {
@@ -1080,6 +1040,7 @@ public sealed class SleeperBotAI
                 if (now - _recipientMeetArrivedAt >= 6.5f)
                 {
                     _recipientMeetPos = null;
+                    _recipientMeetLocation = null;
                     _recipientMeetSlot = -1;
                 }
             }
@@ -1561,61 +1522,11 @@ public sealed class SleeperBotAI
 
     // ---------- Counter-Terrorist bots ----------
 
-    private string PickCtMeetLocation(CCSPlayerController bot)
-    {
-        var ownPlace = SleeperEngine.CleanPlaceName(SleeperEngine.GetPawn(bot)?.LastPlaceName);
-        if (!string.IsNullOrWhiteSpace(ownPlace) && !ownPlace.Equals("an unknown area", StringComparison.OrdinalIgnoreCase))
-            return ownPlace.ToLowerInvariant();
-
-        var candidates = _placeCenters.Keys
-            .Where(k => !string.IsNullOrWhiteSpace(k) && !k.Contains("spawn", StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        if (candidates.Count == 0) candidates = _placeCenters.Keys.ToList();
-        return candidates.Count > 0 ? candidates[Random.Shared.Next(candidates.Count)] : null;
-    }
-
     private void TickCtBots(List<CCSPlayerController> players, CCSPlayerController mole, CCSPlayerController decoy, CPlantedC4 bomb, float delta, float now)
     {
         var aliveCts = players.Where(p => p.TeamNum == 3 && SleeperEngine.IsAlive(p)).ToList();
         if (aliveCts.Count == 0) return;
         float liveElapsed = now - _livePlayStartTime;
-
-        // CT bot initiates !meet <location> once per round before plant
-        if (!_bombPlanted && !_ctMeetSentThisRound && !_ctMeetInFlight && now >= _ctNextMeetTry && now >= _engine.MeetCooldownUntil)
-        {
-            var ctBots = aliveCts.Where(p => p.IsBot).ToList();
-            if (ctBots.Count > 0 && CanBotSpeakOnTeam(3, isCommand: true))
-            {
-                var chosen = ctBots[Random.Shared.Next(ctBots.Count)];
-                var loc = PickCtMeetLocation(chosen);
-                if (!string.IsNullOrWhiteSpace(loc))
-                {
-                    _ctMeetInFlight = true;
-                    int gen = _roundGen;
-                    SayTeamThenAction(chosen, $"!meet {loc}", 0.65f, 1.4f, isCommand: true, () =>
-                    {
-                        _ctMeetInFlight = false;
-                        if (gen != _roundGen || !_engine.IsRoundLive || _freezeActive || !SleeperEngine.IsAlive(chosen) || chosen.TeamNum != 3) return;
-                        if (!_engine.BotExecuteMeet(chosen, loc, out bool jammed, out bool onCooldown)) return;
-                        if (onCooldown)
-                        {
-                            _ctNextMeetTry = Server.CurrentTime + 5f;
-                            return;
-                        }
-                        if (jammed)
-                        {
-                            ScheduleTeamChat(chosen, 0.7f, 1.5f, "comms jammed couldnt send meet", isCommand: false,
-                                bypassCooldown: true, stillValid: () => _engine.IsRoundLive && !_freezeActive);
-                            _ctNextMeetTry = Server.CurrentTime + 11.5f + (float)Random.Shared.NextDouble() * 3.5f;
-                        }
-                    });
-                }
-                else
-                {
-                    _ctNextMeetTry = now + 3f;
-                }
-            }
-        }
 
         // CT bots call !drone post-plant
         if (_bombPlanted && bomb != null && !_ctDroneInFlight && now >= _ctNextDroneTry && now >= _engine.DroneCooldownUntil)
@@ -1655,27 +1566,6 @@ public sealed class SleeperBotAI
             var bp = SleeperEngine.GetPawn(bot);
             if (bp?.AbsOrigin == null) continue;
 
-            // Responder bots move to hold the active !meet spot
-            if (!_bombPlanted && _activeMeetPos != null && now < _activeMeetUntil)
-            {
-                if (bot.Slot == _ctMeetResponderSlot && Dist2D(bp.AbsOrigin, _activeMeetPos) > 155f)
-                    SteerSmartToward(bot, bp, _activeMeetPos, 215f, now, _ctMeetPath, ref _ctMeetNextPathTime);
-                else if (bot.Slot == _ctMeetBackupSlot && Dist2D(bp.AbsOrigin, _activeMeetPos) > 185f)
-                    SteerSmartToward(bot, bp, _activeMeetPos, 210f, now, _ctMeetBackupPath, ref _ctMeetBackupNextPathTime);
-
-                // Any T arriving near the meet spot without shooting CTs is treated as a possible contact
-                if (Dist2D(bp.AbsOrigin, _activeMeetPos) <= 500f)
-                {
-                    foreach (var t in aliveTs)
-                    {
-                        if (_damagedCtSlots.Contains(t.Slot) || mem.ClearedPlainSlots.Contains(t.Slot)) continue;
-                        var tp = SleeperEngine.GetPawn(t);
-                        if (tp?.AbsOrigin != null && Dist2D(tp.AbsOrigin, _activeMeetPos) <= 240f && MathF.Abs(tp.AbsOrigin.Z - _activeMeetPos.Z) <= 85f)
-                            _ctMeetArrivedTs.Add(t.Slot);
-                    }
-                }
-            }
-
             if (liveElapsed >= 10.0f && now >= mem.NextGloveCheckTime)
             {
                 mem.NextGloveCheckTime = now + 1.5f;
@@ -1711,14 +1601,6 @@ public sealed class SleeperBotAI
                         {
                             mem.CheckedGloveSlots.Add(sus.Slot);
                             mem.ClearedPlainSlots.Add(sus.Slot);
-
-                            if (_ctMeetArrivedTs.Contains(sus.Slot) && !_ctClearedCalloutSlots.Contains(sus.Slot))
-                            {
-                                _ctClearedCalloutSlots.Add(sus.Slot);
-                                int clearedId = sus.Slot;
-                                ScheduleTeamChat(bot, 0.8f, 1.8f, $"{ShortName(sus.PlayerName)} has plain hands — decoy got the meet",
-                                    isCommand: false, stillValid: () => _engine.IsRoundLive && !_freezeActive && FindPlayerBySlot(clearedId) != null);
-                            }
                             AdoptClearForCtBots(sus.Slot);
                         }
                     }
@@ -1984,15 +1866,6 @@ public sealed class SleeperBotAI
         if (mem.BelievedSleeperSlot == tTarget.Slot)
             return true;
 
-        // Protect an unhostile T who showed up to the active !meet spot until cleared as plain hands
-        if (!_damagedCtSlots.Contains(tTarget.Slot) &&
-            !mem.ClearedPlainSlots.Contains(tTarget.Slot) &&
-            _ctMeetArrivedTs.Contains(tTarget.Slot) &&
-            Server.CurrentTime < _activeMeetUntil + 10f)
-        {
-            return true;
-        }
-
         return false;
     }
 
@@ -2197,53 +2070,100 @@ public sealed class SleeperBotAI
         _lastPlayerNode[slot] = nodeIdx;
     }
 
+    public string AutoCorrectCallout(string rawQuery)
+    {
+        if (string.IsNullOrWhiteSpace(rawQuery)) return rawQuery;
+        string q = NormalizeCalloutText(rawQuery);
+        if (q.Length == 0) return rawQuery.Trim();
+
+        // 1. Exact alias or learned map callout match
+        if (CalloutAliases.TryGetValue(q, out var exactAlias))
+            return ToTitleCase(exactAlias);
+        if (_placeCenters.ContainsKey(q))
+            return ToTitleCase(q);
+
+        // 2. Build candidate pool from learned map callouts + canonical CS2 callouts
+        var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var k in _placeCenters.Keys) candidates.Add(k);
+        foreach (var v in CalloutAliases.Values) candidates.Add(v);
+
+        string best = null;
+        int bestScore = int.MinValue;
+        var qTokens = q.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+        foreach (var cand in candidates)
+        {
+            string normCand = NormalizeCalloutText(cand);
+            if (normCand.Length == 0) continue;
+
+            int score = 0;
+            if (normCand.Equals(q, StringComparison.OrdinalIgnoreCase)) score += 100;
+            else if (normCand.Contains(q, StringComparison.OrdinalIgnoreCase)) score += 45;
+            else if (q.Contains(normCand, StringComparison.OrdinalIgnoreCase)) score += 25;
+
+            var cTokens = normCand.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            foreach (var qt in qTokens)
+            {
+                if (cTokens.Any(ct => ct.Equals(qt, StringComparison.OrdinalIgnoreCase)))
+                    score += 30;
+                else if (cTokens.Any(ct => ct.StartsWith(qt, StringComparison.OrdinalIgnoreCase) || qt.StartsWith(ct, StringComparison.OrdinalIgnoreCase)))
+                    score += 18;
+            }
+
+            int dist = LevenshteinDistance(q, normCand);
+            int maxLen = Math.Max(q.Length, normCand.Length);
+            float sim = maxLen > 0 ? 1f - (dist / (float)maxLen) : 0f;
+            if (sim >= 0.45f) score += (int)MathF.Round(sim * 40f);
+            else score -= dist * 2;
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = cand;
+            }
+        }
+
+        if (best != null && bestScore >= 18)
+            return ToTitleCase(best);
+
+        return ToTitleCase(rawQuery.Trim());
+    }
+
     private bool TryResolveLocation(string rawQuery, out Vector resolved)
     {
         resolved = null;
         if (string.IsNullOrWhiteSpace(rawQuery)) return false;
 
-        string q = rawQuery.Trim().ToLowerInvariant();
-        string alias = q switch
-        {
-            "a" or "a site" or "site a" => "bombsite a",
-            "b" or "b site" or "site b" => "bombsite b",
-            "mid" => "middle",
-            "long" or "a long" or "long a" => "long doors",
-            "tuns" or "tunnels" => "upper tunnel",
-            "cat" => "catwalk",
-            "ct" => "ct spawn",
-            "t" => "t spawn",
-            "apps" => "apartments",
-            _ => q
-        };
+        string corrected = AutoCorrectCallout(rawQuery);
+        string q = NormalizeCalloutText(corrected);
 
-        // Exact match in learned map callouts
         if (_placeCenters.TryGetValue(q, out var exact))
         {
             resolved = new Vector(exact.X, exact.Y, exact.Z);
             return true;
         }
-        if (_placeCenters.TryGetValue(alias, out var exactAlias))
-        {
-            resolved = new Vector(exactAlias.X, exactAlias.Y, exactAlias.Z);
-            return true;
-        }
 
-        // Substring / token overlap against learned callouts
-        var tokens = q.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string bestKey = null;
-        int bestScore = 0;
+        int bestScore = int.MinValue;
+        var qTokens = q.Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
         foreach (var kv in _placeCenters)
         {
+            string normKey = NormalizeCalloutText(kv.Key);
             int score = 0;
-            if (kv.Key.Contains(q, StringComparison.OrdinalIgnoreCase) || kv.Key.Contains(alias, StringComparison.OrdinalIgnoreCase))
-                score += 10;
-            foreach (var tok in tokens)
+            if (normKey.Contains(q, StringComparison.OrdinalIgnoreCase) || q.Contains(normKey, StringComparison.OrdinalIgnoreCase))
+                score += 40;
+            foreach (var qt in qTokens)
             {
-                if (tok.Length >= 2 && kv.Key.Contains(tok, StringComparison.OrdinalIgnoreCase))
-                    score += 3;
+                if (qt.Length >= 2 && normKey.Contains(qt, StringComparison.OrdinalIgnoreCase))
+                    score += 20;
             }
+
+            int dist = LevenshteinDistance(q, normKey);
+            int maxLen = Math.Max(q.Length, normKey.Length);
+            float sim = maxLen > 0 ? 1f - (dist / (float)maxLen) : 0f;
+            if (sim >= 0.45f) score += (int)MathF.Round(sim * 35f);
+
             if (score > bestScore)
             {
                 bestScore = score;
@@ -2251,18 +2171,18 @@ public sealed class SleeperBotAI
             }
         }
 
-        if (bestKey != null)
+        if (bestKey != null && bestScore >= 15)
         {
             var c = _placeCenters[bestKey];
             resolved = new Vector(c.X, c.Y, c.Z);
             return true;
         }
 
-        // Fallback to any matching nav node place name
         for (int i = 0; i < _navPlaces.Count && i < _navNodes.Count; i++)
         {
             if (string.IsNullOrEmpty(_navPlaces[i])) continue;
-            if (_navPlaces[i].Contains(q, StringComparison.OrdinalIgnoreCase) || _navPlaces[i].Contains(alias, StringComparison.OrdinalIgnoreCase))
+            string normPlace = NormalizeCalloutText(_navPlaces[i]);
+            if (normPlace.Contains(q, StringComparison.OrdinalIgnoreCase) || q.Contains(normPlace, StringComparison.OrdinalIgnoreCase))
             {
                 var n = _navNodes[i];
                 resolved = new Vector(n.X, n.Y, n.Z);
@@ -2271,6 +2191,56 @@ public sealed class SleeperBotAI
         }
 
         return false;
+    }
+
+    private static string NormalizeCalloutText(string s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return "";
+        var sb = new StringBuilder(s.Length);
+        foreach (char c in s.Trim().ToLowerInvariant())
+        {
+            if (char.IsLetterOrDigit(c) || c == ' ') sb.Append(c);
+            else if (c == '_' || c == '-') sb.Append(' ');
+        }
+        string cleaned = sb.ToString();
+        while (cleaned.Contains("  ")) cleaned = cleaned.Replace("  ", " ");
+        return cleaned.Trim();
+    }
+
+    private static string ToTitleCase(string s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return s;
+        var words = s.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < words.Length; i++)
+        {
+            string w = words[i];
+            if (w.Equals("ct", StringComparison.OrdinalIgnoreCase) || w.Equals("t", StringComparison.OrdinalIgnoreCase) ||
+                w.Equals("a", StringComparison.OrdinalIgnoreCase) || w.Equals("b", StringComparison.OrdinalIgnoreCase))
+                words[i] = w.ToUpperInvariant();
+            else
+                words[i] = char.ToUpperInvariant(w[0]) + (w.Length > 1 ? w.Substring(1).ToLowerInvariant() : "");
+        }
+        return string.Join(" ", words);
+    }
+
+    private static int LevenshteinDistance(string a, string b)
+    {
+        if (a.Length == 0) return b.Length;
+        if (b.Length == 0) return a.Length;
+        var dp = new int[a.Length + 1, b.Length + 1];
+        for (int i = 0; i <= a.Length; i++) dp[i, 0] = i;
+        for (int j = 0; j <= b.Length; j++) dp[0, j] = j;
+        for (int i = 1; i <= a.Length; i++)
+        {
+            for (int j = 1; j <= b.Length; j++)
+            {
+                int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                dp[i, j] = Math.Min(
+                    Math.Min(dp[i - 1, j] + 1, dp[i, j - 1] + 1),
+                    dp[i - 1, j - 1] + cost);
+            }
+        }
+        return dp[a.Length, b.Length];
     }
 
     private List<Vector> FindNavPath(Vector start, Vector goal)
