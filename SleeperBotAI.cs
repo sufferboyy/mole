@@ -847,35 +847,7 @@ public sealed class SleeperBotAI
                 }
             }
 
-            // Pre-plant: don't chase or lock onto CTs; stay blended near bomb carrier/team if a CT walks into view
-            bool ctInFront = players.Any(p =>
-                p.TeamNum == 3 && SleeperEngine.IsAlive(p) &&
-                SleeperEngine.GetPawn(p)?.AbsOrigin is Vector ctPos &&
-                Dist2D(pawn.AbsOrigin, ctPos) <= 1200f &&
-                MathF.Abs(pawn.AbsOrigin.Z - ctPos.Z) <= 180f &&
-                MathF.Abs(NormalizeYaw(YawTo(pawn.AbsOrigin, ctPos) - GetYaw(pawn))) <= 40f);
-
-            if (ctInFront)
-            {
-                var anchor = players.FirstOrDefault(p => p.Slot == _cachedCarrierSlot && p.Slot != bot.Slot && SleeperEngine.IsAlive(p))
-                             ?? players.Where(p => p.TeamNum == 2 && p.Slot != bot.Slot && SleeperEngine.IsAlive(p))
-                                       .OrderBy(p =>
-                                       {
-                                           var o = SleeperEngine.GetPawn(p)?.AbsOrigin;
-                                           return o != null ? Dist2D(pawn.AbsOrigin, o) : float.MaxValue;
-                                       })
-                                       .FirstOrDefault();
-
-                var ap = anchor != null ? SleeperEngine.GetPawn(anchor) : null;
-                if (ap?.AbsOrigin != null)
-                {
-                    float dAnchor = Dist2D(pawn.AbsOrigin, ap.AbsOrigin);
-                    if (dAnchor > 180f)
-                        SteerSmartToward(bot, pawn, ap.AbsOrigin, 215f, now, _sleeperPath, ref _sleeperNextPathTime);
-                    else
-                        ZeroOrKeepVelocityWithYaw(pawn, YawTo(pawn.AbsOrigin, ap.AbsOrigin));
-                }
-            }
+            // Let CS2's native bot AI handle movement/aim smoothly; TickFireSuppression prevents attacking CTs
             return;
         }
 
