@@ -918,13 +918,6 @@ public sealed class SleeperEngine
         try { Utilities.SetStateChanged(ent, cls, field); } catch { }
     }
 
-    // CEconItemView is a native object, not a CBaseEntity - dirty its fields through the handle
-    private static void Dirty(CEconItemView item, string cls, string field)
-    {
-        if (item == null || !item.IsValid) return;
-        try { Utilities.SetStateChanged(item.Handle, cls, field); } catch { }
-    }
-
     // ---------- sleeper victory panel ----------
 
     private const bool MaskMvpAvatar = true;
@@ -1734,24 +1727,17 @@ public sealed class SleeperEngine
 
         TrySet(() => item.Initialized = true);
 
-        // Mark CEconItemView fields dirty explicitly so CS2 replicates the new glove definition
-        Dirty(item, "CEconItemView", "m_iItemDefinitionIndex");
-        Dirty(item, "CEconItemView", "m_iEntityQuality");
-        Dirty(item, "CEconItemView", "m_iAccountID");
-        Dirty(item, "CEconItemView", "m_iItemIDLow");
-        Dirty(item, "CEconItemView", "m_iItemIDHigh");
-        Dirty(item, "CEconItemView", "m_bInitialized");
-        Dirty(item, "CEconItemView", "m_NetworkedDynamicAttributes");
+        // CEconItemView has no entity handle here, so dirty the owning pawn's econ field -
+        // that re-networks the whole nested glove struct in one go
+        unchecked { pawn.EconGlovesChanged++; }
+        Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
+        Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
 
         _gloveStyledSlots.Add(slot);
 
         if (_guidelinesBlocked)
             GearLog(p, "gloves need blocked item fields. Set \"FollowCS2ServerGuidelines\": false in addons/counterstrikesharp/configs/core.json and restart.");
         GearLog(p, $"gloves set: def {gloveDefIndex}, paint {glovePaintKit}, paintAttrOk={!_setAttrBroken}");
-
-        unchecked { pawn.EconGlovesChanged++; }
-        Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
-        Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
 
         // Re-assert on next server tick so CS2's spawn/equip pass doesn't overwrite EconGloves
         Server.NextFrame(() =>
@@ -1768,8 +1754,6 @@ public sealed class SleeperEngine
             {
                 gl.ItemDefinitionIndex = gloveDefIndex;
                 TrySet(() => gl.Initialized = true);
-                Dirty(gl, "CEconItemView", "m_iItemDefinitionIndex");
-                Dirty(gl, "CEconItemView", "m_bInitialized");
             }
 
             unchecked { pw.EconGlovesChanged++; }
