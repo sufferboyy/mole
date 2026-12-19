@@ -64,6 +64,7 @@ public sealed class SleeperEngine
 
     // Internal read-only surface for SleeperBotAI
     internal bool IsRoundLive => _roundLive;
+    internal bool IsMoleWonRound => _moleWonRound;
     internal float CurrentTime => Server.CurrentTime;
     internal CCSPlayerController Mole => _mole;
     internal CCSPlayerController Decoy => _decoy;
@@ -277,7 +278,8 @@ public sealed class SleeperEngine
 
         try
         {
-            currentC4.Remove();
+            if (currentC4.IsValid)
+                currentC4.AcceptInput("Kill");
             target.GiveNamedItem("weapon_c4");
             Log($"Bomb fairly assigned on spawn to {target.PlayerName} (bot={target.IsBot})");
         }
@@ -401,7 +403,8 @@ public sealed class SleeperEngine
 
         try
         {
-            c4.Remove();
+            if (c4.IsValid)
+                c4.AcceptInput("Kill");
             sleeper.GiveNamedItem("weapon_c4");
             if (!sleeper.IsBot)
                 sleeper.PrintToChat($" {Green}[Game]{Default} You lifted the bomb off {Yellow}{carrier.PlayerName}{Default}'s back.");
@@ -429,6 +432,7 @@ public sealed class SleeperEngine
         {
             DrawMoleWinPanel();
             HoldDefusedState();
+            _bots?.TickPostRoundSleeperWin(delta, now);
             return;
         }
 
@@ -537,6 +541,7 @@ public sealed class SleeperEngine
 
         _nextMole = _mole;
         _moleWonRound = true;
+        _bots?.OnSleeperVictory(_mole);
 
         _sleeperDefused = true;
         _roundEnded = false;
@@ -785,7 +790,7 @@ public sealed class SleeperEngine
 
     private static void BeginDefuseBar(CCSPlayerPawn pawn, float seconds)
     {
-        if (pawn == null) return;
+        if (pawn == null || !pawn.IsValid) return;
         try
         {
             pawn.ProgressBarDuration = Math.Max(1, (int)MathF.Round(seconds));
@@ -800,7 +805,7 @@ public sealed class SleeperEngine
 
     private void HoldLikeDefuser(CCSPlayerController who, CCSPlayerPawn pawn)
     {
-        if (pawn == null || who == null) return;
+        if (pawn == null || !pawn.IsValid || who == null) return;
         try
         {
             if (!pawn.IsDefusing)
@@ -850,7 +855,7 @@ public sealed class SleeperEngine
         try { if (who != null && who.IsValid && !who.IsBot) who.ExecuteClientCommand("-duck"); } catch { }
         if (who != null) _duckCmdAt.Remove(who.Slot);
 
-        if (pawn == null) return;
+        if (pawn == null || !pawn.IsValid) return;
         try
         {
             pawn.ProgressBarDuration = 0;
@@ -879,6 +884,7 @@ public sealed class SleeperEngine
 
     private static void Dirty(CBaseEntity ent, string cls, string field)
     {
+        if (ent == null || !ent.IsValid) return;
         try { Utilities.SetStateChanged(ent, cls, field); } catch { }
     }
 
@@ -995,6 +1001,28 @@ public sealed class SleeperEngine
         var victim = e.Userid;
         var attacker = e.Attacker;
         if (victim == null || attacker == null || !victim.IsValid || !attacker.IsValid) return HookResult.Continue;
+
+        // Post-defusal rule: CTs cannot harm the Sleeper; Ts can freely kill the Sleeper
+        if (_moleWonRound && _mole != null && _mole.IsValid && victim.Slot == _mole.Slot)
+        {
+            if (attacker.TeamNum == 3)
+            {
+                SleeperBotAI.RefundDamageDirect(victim, e.DmgHealth, e.DmgArmor);
+                return HookResult.Continue;
+            }
+
+            if (attacker.TeamNum == 2 && attacker.Slot != victim.Slot)
+            {
+                var mp = P(victim);
+                if (mp != null && mp.Health > 1 && e.DmgHealth > 0)
+                {
+                    int extra = e.DmgHealth * 2;
+                    mp.Health = Math.Max(1, mp.Health - extra);
+                    Dirty(mp, "CBaseEntity", "m_iHealth");
+                }
+                return HookResult.Continue;
+            }
+        }
 
         if (_bots != null && _bots.OnPlayerHurtCheckProtection(attacker, victim, e.DmgHealth, e.DmgArmor))
             return HookResult.Continue;
@@ -1688,6 +1716,7 @@ public sealed class SleeperEngine
 
     private void ResetGloves(CCSPlayerController p)
     {
+        if (p == null || !p.IsValid || !Alive(p)) return;
         _gloveStyledSlots.Remove(p.Slot);
         var pawn = P(p);
         if (pawn == null || !pawn.IsValid) return;
