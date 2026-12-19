@@ -42,6 +42,7 @@ public sealed class SleeperEngine
     private int _ctScoreAtWin = -1;
     private int _sleeperCtBonus;
     private int _bonusGamePhase = -1;
+    private int _roundGen;
 
     private bool _moleWonRound;
     private CCSPlayerController _maskedMole;
@@ -208,6 +209,7 @@ public sealed class SleeperEngine
             Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset is now {Yellow}{_mode.ToString().ToLowerInvariant()}{Default}.");
         }
 
+        _roundGen++;
         _mole = null; _decoy = null; _progress = 0; _decoyProgress = 0;
         _defusing = false; _decoyLocked = false; _decoyBarActive = false;
         _sleeperDefused = false;
@@ -1174,6 +1176,7 @@ public sealed class SleeperEngine
         _roundLive = false;
         _defusing = false;
         _roundEnded = true;
+        _roundGen++;
         _bots?.OnRoundEnd();
 
         if (_sleeperCtBonus > 0 && !_sleeperDefused)
@@ -1682,7 +1685,7 @@ public sealed class SleeperEngine
         }
     }
 
-private static void StampItemId(CEconItemView item, CCSPlayerController p)
+    private static void StampItemId(CEconItemView item, CCSPlayerController p)
     {
         var id = _nextItemId++;
         if (id == 0) id = _nextItemId++;
