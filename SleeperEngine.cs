@@ -918,6 +918,13 @@ public sealed class SleeperEngine
         try { Utilities.SetStateChanged(ent, cls, field); } catch { }
     }
 
+    // CEconItemView is a native object, not a CBaseEntity - dirty its fields through the handle
+    private static void Dirty(CEconItemView item, string cls, string field)
+    {
+        if (item == null || !item.IsValid) return;
+        try { Utilities.SetStateChanged(item.Handle, cls, field); } catch { }
+    }
+
     // ---------- sleeper victory panel ----------
 
     private const bool MaskMvpAvatar = true;
