@@ -42,8 +42,7 @@ public sealed class SleeperEngine
 
     private static readonly string[] DefaultMapPool =
     {
-        "de_dust2", "de_mirage", "de_inferno", "de_nuke", "de_overpass",
-        "de_ancient", "de_anubis", "de_vertigo", "de_train"
+        "de_dust2", "de_mirage", "de_inferno", "de_nuke", "de_overpass", "de_ancient", "de_anubis"
     };
 
     private CCSPlayerController _mole;
@@ -152,8 +151,9 @@ public sealed class SleeperEngine
             }
         });
 
-        // Human !meet lines are intercepted here so the raw command never echoes to chat
-        _host.RegisterListener<Listeners.OnClientCommand>(OnClientCommand);
+        // Human !meet lines are intercepted on say/say_team so the raw command never echoes to chat.
+        _host.AddCommandListener("say", OnClientSay, HookMode.Pre);
+        _host.AddCommandListener("say_team", OnClientSay, HookMode.Pre);
 
         _host.RegisterEventHandler<EventRoundStart>(OnRoundStart);
         _host.RegisterEventHandler<EventRoundFreezeEnd>(OnFreezeEnd);
@@ -189,7 +189,8 @@ public sealed class SleeperEngine
     public void Unload()
     {
         try { VirtualFunctions.CBaseEntity_TakeDamageOldFunc.Unhook(OnTakeDamagePre, HookMode.Pre); } catch { }
-        try { _host.RemoveListener<Listeners.OnClientCommand>(OnClientCommand); } catch { }
+        try { _host.RemoveCommandListener("say", OnClientSay, HookMode.Pre); } catch { }
+        try { _host.RemoveCommandListener("say_team", OnClientSay, HookMode.Pre); } catch { }
         RemoveSuspectGlow();
     }
 
@@ -1958,14 +1959,12 @@ public sealed class SleeperEngine
         return string.IsNullOrWhiteSpace(s) ? null : s;
     }
 
-    // Intercepts say/say_team so a typed !meet never echoes to chat.
-    private HookResult OnClientCommand(int playerSlot, string command, string argString)
+    // Command listener on say/say_team. Returning Handled swallows the line so !meet never echoes.
+    private HookResult OnClientSay(CCSPlayerController? player, CommandInfo info)
     {
-        if (!string.Equals(command, "say", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(command, "say_team", StringComparison.OrdinalIgnoreCase))
-            return HookResult.Continue;
+        if (player == null || !player.IsValid) return HookResult.Continue;
 
-        var raw = (argString ?? "").Trim();
+        var raw = (info.ArgString ?? "").Trim();
         if (raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"')
             raw = raw.Substring(1, raw.Length - 2).Trim();
 
@@ -1976,12 +1975,9 @@ public sealed class SleeperEngine
         // Guard against "!meeting"
         if (raw.Length > 5 && !char.IsWhiteSpace(raw[5])) return HookResult.Continue;
 
-        var player = Utilities.GetPlayerFromSlot(playerSlot);
-        if (player == null || !player.IsValid) return HookResult.Continue;
-
         string rest = raw.Length > 5 ? raw.Substring(5).Trim() : "";
         HandleMeetChat(player, rest);
-        return HookResult.Stop;
+        return HookResult.Handled;
     }
 
     private void HandleMeetChat(CCSPlayerController p, string rawLocation)
