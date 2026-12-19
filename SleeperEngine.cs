@@ -201,7 +201,7 @@ public sealed class SleeperEngine
         _markedSuspect = null;
         _infections = 0; _assignTries = 0; _roundLive = true;
 
-        _bots?.OnRoundStart();
+        _bots?.OnRoundStart(rules?.WarmupPeriod ?? false);
 
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
         if (_mode == SleeperMode.Infected && _cfg.IntelEnabled)
@@ -212,6 +212,7 @@ public sealed class SleeperEngine
 
     private HookResult OnFreezeEnd(EventRoundFreezeEnd e, GameEventInfo info)
     {
+        _bots?.OnFreezeEnd();
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
         return HookResult.Continue;
     }
@@ -963,6 +964,7 @@ public sealed class SleeperEngine
         }
 
         bool wasMarkedSuspect = _markedSuspect != null && _markedSuspect.IsValid && victim.Slot == _markedSuspect.Slot;
+        bool killedWasSleeper = _mole != null && victim.Slot == _mole.Slot;
 
         if (wasMarkedSuspect && killer != null && killer.IsValid && killer.TeamNum == 2 && killer.Slot != victim.Slot)
         {
@@ -977,6 +979,9 @@ public sealed class SleeperEngine
                 Server.PrintToChatAll($" {Green}[Game]{Default} {Yellow}{killer.PlayerName}{Default} eliminated marked suspect {Yellow}{victim.PlayerName}{Default}.");
             }
         }
+
+        if (wasMarkedSuspect)
+            _bots?.OnMarkedSuspectKilled(victim, killedWasSleeper);
 
         _bots?.OnPlayerDeath(victim, killer);
 
@@ -1019,6 +1024,7 @@ public sealed class SleeperEngine
             }
         }
 
+        _bots?.OnSleeperDown();
         Server.PrintToChatAll($" {Green}[Game]{Default} The sleeper is down. " +
                               $"{LightBlue}CTs must defuse themselves.");
         return HookResult.Continue;
