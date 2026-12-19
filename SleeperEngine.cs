@@ -1630,7 +1630,7 @@ public sealed class SleeperEngine
                $"<font class='fontSize-s' color='#b0b0b0'>{progress:0.0}s</font>";
     }
 
-    private const bool EnableSleeperGloves = false; // Set true after confirming the crash is gone
+private const bool EnableSleeperGloves = true;
     private static readonly bool DebugLogging = true;
 
     private static void Log(string msg)
@@ -1643,7 +1643,7 @@ public sealed class SleeperEngine
 
     private void Gear(CCSPlayerController p)
     {
-        if (!EnableSleeperGloves) return;
+        if (!EnableSleeperGloves) { Log("Gear skipped: EnableSleeperGloves is false"); return; }
         if (p == null || !p.IsValid || !Alive(p)) { Log("Gear skipped: player invalid or dead"); return; }
         var pawn = P(p);
         if (pawn == null) { Log("Gear skipped: no pawn"); return; }
@@ -1683,6 +1683,22 @@ public sealed class SleeperEngine
         {
             _guidelinesBlocked = true;
         }
+        catch { }
+    }
+
+    private static bool TrySetLogged(CCSPlayerController p, string what, Action set)
+    {
+        try { set(); return true; }
+        catch (Exception ex)
+        {
+            if (ex.Message.Contains("FollowCS2ServerGuidelines"))
+            {
+                _guidelinesBlocked = true;
+                GearLog(p, $"glove BLOCKED: {what} (guidelines)");
+            }
+            else GearLog(p, $"glove FAILED: {what} -> {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
     }
 
     private static void StampItemId(CEconItemView item, CCSPlayerController p)
@@ -1703,63 +1719,89 @@ public sealed class SleeperEngine
     {
         if (p == null || !p.IsValid || pawn == null || !pawn.IsValid) return;
 
-        var (gloveDefIndex, glovePaintKit) = ResolveRedGloves(_cfg.MoleGloves);
+        var item = pawn.EconGloves;
+        if (item == null) { GearLog(p, "glove FAIL: EconGloves is null"); return; }
+
+        var (defIndex, paintKit) = ResolveRedGloves(_cfg.MoleGloves);
         int roundGen = _roundGen;
         int slot = p.Slot;
 
-        var item = pawn.EconGloves;
-        if (item == null) return;
+        // Definition index is the write that must stick. If it is blocked the rest is pointless.
+        if (!TrySetLogged(p, "ItemDefinitionIndex", () => item.ItemDefinitionIndex = defIndex))
+        {
+            GearLog(p, "gloves need \"FollowCS2ServerGuidelines\": false in addons/counterstrikesharp/configs/core.json, then a server restart");
+            return;
+        }
 
-        item.NetworkedDynamicAttributes.Attributes.RemoveAll();
-        item.AttributeList.Attributes.RemoveAll();
+        TrySet(() => item.NetworkedDynamicAttributes.Attributes.RemoveAll());
+        TrySet(() => item.AttributeList.Attributes.RemoveAll());
 
-        item.ItemDefinitionIndex = gloveDefIndex;
         StampItemId(item, p);
         TrySet(() => item.EntityQuality = 3);
         TrySet(() => item.EntityLevel = 1);
+        TrySet(() => item.Initialized = true);
 
-        SetAttr(item.NetworkedDynamicAttributes, "set item texture prefab", glovePaintKit);
+        SetAttr(item.NetworkedDynamicAttributes, "set item texture prefab", paintKit);
         SetAttr(item.NetworkedDynamicAttributes, "set item texture seed", 0f);
         SetAttr(item.NetworkedDynamicAttributes, "set item texture wear", 0.001f);
-        SetAttr(item.AttributeList, "set item texture prefab", glovePaintKit);
+        SetAttr(item.AttributeList, "set item texture prefab", paintKit);
         SetAttr(item.AttributeList, "set item texture seed", 0f);
         SetAttr(item.AttributeList, "set item texture wear", 0.001f);
 
-        TrySet(() => item.Initialized = true);
+        TrySet(() => pawn.EconGloves = item);
+        TrySet(() => pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},1"));
 
-        // CEconItemView has no entity handle here, so dirty the owning pawn's econ field -
-        // that re-networks the whole nested glove struct in one go
+        _gloveStyledSlots.Add(slot);
+        PushGloves(pawn);
+
+        GearLog(p, $"gloves applied def={defIndex} paint={paintKit} attrOk={!_setAttrBroken} blocked={_guidelinesBlocked}");
+
+        // CS2's spawn/equip pass overwrites EconGloves shortly after role assignment
+        _host.AddTimer(0.5f, () => ReassertGloves(slot, roundGen, defIndex));
+        _host.AddTimer(1.5f, () => ReassertGloves(slot, roundGen, defIndex));
+    }
+
+    private static void PushGloves(CCSPlayerPawn pawn)
+    {
         unchecked { pawn.EconGlovesChanged++; }
         Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
         Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
+    }
 
-        _gloveStyledSlots.Add(slot);
+    private void ReassertGloves(int slot, int roundGen, ushort defIndex)
+    {
+        if (roundGen != _roundGen || !_roundLive) return;
+        var player = Utilities.GetPlayers().FirstOrDefault(x => x != null && x.IsValid && x.Slot == slot);
+        if (player == null || !Alive(player) || _mole == null || player.Slot != _mole.Slot) return;
 
-        if (_guidelinesBlocked)
-            GearLog(p, "gloves need blocked item fields. Set \"FollowCS2ServerGuidelines\": false in addons/counterstrikesharp/configs/core.json and restart.");
-        GearLog(p, $"gloves set: def {gloveDefIndex}, paint {glovePaintKit}, paintAttrOk={!_setAttrBroken}");
+        var pw = P(player);
+        if (pw == null || !pw.IsValid || pw.LifeState != (byte)LifeState_t.LIFE_ALIVE) return;
 
-        // Re-assert on next server tick so CS2's spawn/equip pass doesn't overwrite EconGloves
-        Server.NextFrame(() =>
+        var gl = pw.EconGloves;
+        if (gl == null) return;
+
+        if (gl.ItemDefinitionIndex != defIndex)
         {
-            if (roundGen != _roundGen || !_roundLive) return;
-            var player = Utilities.GetPlayers().FirstOrDefault(x => x != null && x.IsValid && x.Slot == slot);
-            if (player == null || !Alive(player) || _mole == null || player.Slot != _mole.Slot) return;
+            TrySet(() => gl.ItemDefinitionIndex = defIndex);
+            TrySet(() => gl.Initialized = true);
+        }
+        TrySet(() => pw.EconGloves = gl);
+        PushGloves(pw);
+    }
 
-            var pw = P(player);
-            if (pw == null || !pw.IsValid || pw.LifeState != (byte)LifeState_t.LIFE_ALIVE) return;
+    private void CmdGloveTest(CCSPlayerController p, CommandInfo info)
+    {
+        if (p == null || !p.IsValid) return;
+        var pawn = P(p);
+        if (pawn == null || !Alive(p)) { info.ReplyToCommand("You must be alive."); return; }
 
-            var gl = pw.EconGloves;
-            if (gl != null && gl.ItemDefinitionIndex != gloveDefIndex)
-            {
-                gl.ItemDefinitionIndex = gloveDefIndex;
-                TrySet(() => gl.Initialized = true);
-            }
+        ApplyRedGloves(p, pawn);
 
-            unchecked { pw.EconGlovesChanged++; }
-            Dirty(pw, "CCSPlayerPawn", "m_EconGloves");
-            Dirty(pw, "CCSPlayerPawn", "m_nEconGlovesChanged");
-        });
+        var g = pawn.EconGloves;
+        info.ReplyToCommand(
+            $"def={g?.ItemDefinitionIndex} quality={g?.EntityQuality} account={g?.AccountID} init={g?.Initialized} " +
+            $"netAttrs={g?.NetworkedDynamicAttributes.Attributes.Count} attrs={g?.AttributeList.Attributes.Count} " +
+            $"changed={pawn.EconGlovesChanged} guidelinesBlocked={_guidelinesBlocked} attrNativeBroken={_setAttrBroken}");
     }
 
     private void ResetAllStyledGloves()
@@ -1782,18 +1824,17 @@ public sealed class SleeperEngine
         try
         {
             var item = pawn.EconGloves;
-            item.NetworkedDynamicAttributes.Attributes.RemoveAll();
-            item.AttributeList.Attributes.RemoveAll();
-            item.ItemDefinitionIndex = 0;
+            TrySet(() => item.NetworkedDynamicAttributes.Attributes.RemoveAll());
+            TrySet(() => item.AttributeList.Attributes.RemoveAll());
+            TrySet(() => item.ItemDefinitionIndex = 0);
             TrySet(() => item.ItemID = 0);
             TrySet(() => item.ItemIDLow = 0);
             TrySet(() => item.ItemIDHigh = 0);
             TrySet(() => item.EntityQuality = 0);
             TrySet(() => item.Initialized = false);
+            TrySet(() => pawn.EconGloves = item);
 
-            unchecked { pawn.EconGlovesChanged++; }
-            Dirty(pawn, "CCSPlayerPawn", "m_EconGloves");
-            Dirty(pawn, "CCSPlayerPawn", "m_nEconGlovesChanged");
+            PushGloves(pawn);
             pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},0");
         }
         catch (Exception ex)
