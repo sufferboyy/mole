@@ -380,7 +380,7 @@ public sealed class SleeperBotAI
         }
     }
 
-    public void TickPostRoundSleeperWin(float delta, float now)
+public void TickPostRoundSleeperWin(float delta, float now)
     {
         var mole = _engine.Mole;
         if (mole == null || !mole.IsValid || !SleeperEngine.IsAlive(mole)) return;
@@ -397,10 +397,7 @@ public sealed class SleeperBotAI
         foreach (var ct in players.Where(p => p.IsBot && p.TeamNum == 3 && SleeperEngine.IsAlive(p)))
             LockBotFire(ct, 20);
 
-        // Terrorists must turn on and try to kill the Sleeper even if not voted as suspect
-        if (now < _nextCombatTime) return;
-        _nextCombatTime = now + 0.16f;
-
+        // Terrorists turn on the Sleeper and fire their actual weapon
         foreach (var bot in players.Where(p => p.IsBot && p.TeamNum == 2 && p.Slot != mole.Slot && SleeperEngine.IsAlive(p)))
         {
             var bp = SleeperEngine.GetPawn(bot);
@@ -412,32 +409,55 @@ public sealed class SleeperBotAI
             if (dist > 130f && dist <= 340f && dz <= 55f)
                 SteerToward(bot, bp, mp.AbsOrigin, 220f, now);
 
-            if (dist > 520f || dz > 85f) continue;
+            if (dist > 700f || dz > 120f) continue;
 
-            var mem = GetMemory(bot.Slot);
-            float yaw = YawTo(bp.AbsOrigin, mp.AbsOrigin);
-            ZeroOrKeepVelocityWithYaw(bp, yaw);
+            // Aim at the Sleeper's upper body
+            var targetPos = new Vector(mp.AbsOrigin.X, mp.AbsOrigin.Y, mp.AbsOrigin.Z + 44f);
+            var fromPos = new Vector(bp.AbsOrigin.X, bp.AbsOrigin.Y, bp.AbsOrigin.Z + 64f);
+            float yaw = YawTo(fromPos, targetPos);
+            float horizDist = MathF.Max(1f, Dist2D(fromPos, targetPos));
+            float pitch = -MathF.Atan2(targetPos.Z - fromPos.Z, horizDist) * (180f / MathF.PI);
 
-            if (now < mem.NextAttackTime) continue;
-            mem.NextAttackTime = now + 0.22f + (float)Random.Shared.NextDouble() * 0.18f;
-
-            float hitChance = Math.Clamp(0.65f - (dist / 1000f), 0.25f, 0.62f);
-            try { bp.EmitSound("Weapon_AK47.Single"); } catch { }
-
-            if (Random.Shared.NextDouble() <= hitChance && mp.Health > 0)
+            try
             {
-                int dmg = Math.Clamp((int)MathF.Round(14f + (float)Random.Shared.NextDouble() * 14f), 12, 26);
-                int nextHp = Math.Max(0, mp.Health - dmg);
-                mp.Health = nextHp;
-                SleeperEngine.MarkDirty(mp, "CBaseEntity", "m_iHealth");
+                bp.Teleport(null, new QAngle(pitch, yaw, 0f), null);
+            }
+            catch { }
 
-                if (nextHp <= 0)
+            // Ensure the bot's weapon is allowed to fire immediately and press Attack
+            var weapon = bp.WeaponServices?.ActiveWeapon?.Value;
+            if (weapon != null && weapon.IsValid)
+            {
+                try
                 {
-                    _pendingBotKills[mole.Slot] = (bot.Slot, now);
-                    try { mp.CommitSuicide(false, true); } catch { }
-                    break;
+                    if (weapon.NextPrimaryAttackTick > Server.TickCount)
+                    {
+                        weapon.NextPrimaryAttackTick = Server.TickCount;
+                        SleeperEngine.MarkDirty(weapon, "CBasePlayerWeapon", "m_nNextPrimaryAttackTick");
+                    }
+                }
+                catch { }
+            }
+
+            try
+            {
+                var mem = GetMemory(bot.Slot);
+                if (now >= mem.NextAttackTime)
+                {
+                    mem.NextAttackTime = now + 0.12f;
+                    bot.ExecuteClientCommand("+attack");
+                    int botSlot = bot.Slot;
+                    _host.AddTimer(0.08f, () =>
+                    {
+                        var b = FindPlayerBySlot(botSlot);
+                        if (b != null && b.IsValid && b.IsBot)
+                        {
+                            try { b.ExecuteClientCommand("-attack"); } catch { }
+                        }
+                    });
                 }
             }
+            catch { }
         }
     }
 
