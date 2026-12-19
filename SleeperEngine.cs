@@ -22,6 +22,12 @@ public sealed class SleeperEngine
     private SleeperMode _mode = SleeperMode.Standard;
     private SleeperMode? _pendingMode;
 
+    // End-of-match ruleset vote
+    private const float ModeVoteSeconds = 12f;
+    private bool _voteActive;
+    private int _voteGen;
+    private readonly Dictionary<int, SleeperMode> _modeVotes = new();
+
     private CCSPlayerController _mole;
     private CCSPlayerController _nextMole;
     private CCSPlayerController _decoy;
@@ -81,7 +87,7 @@ public sealed class SleeperEngine
     public void Load()
     {
         _cfg = SleeperConfig.Load(_host.ModuleDirectory);
-        _mode = _cfg.Mode.Equals("infected", StringComparison.OrdinalIgnoreCase)
+        _mode = (_cfg.Mode.Equals("infected", StringComparison.OrdinalIgnoreCase) || _cfg.Mode.Equals("infection", StringComparison.OrdinalIgnoreCase))
             ? SleeperMode.Infected
             : SleeperMode.Standard;
 
@@ -117,6 +123,7 @@ public sealed class SleeperEngine
         _host.RegisterEventHandler<EventPlayerDisconnect>(OnDisconnect);
         _host.RegisterEventHandler<EventCsWinPanelRound>(OnWinPanel, HookMode.Pre);
         _host.RegisterEventHandler<EventRoundMvp>(OnRoundMvp, HookMode.Pre);
+        _host.RegisterEventHandler<EventCsWinPanelMatch>(OnMatchEnd);
 
         _host.AddCommand("help", "Displays all Chat Commands and their functions.", CmdHelp);
         _host.AddCommand("whoami", "Check your role.", CmdWhoAmI);
@@ -124,7 +131,9 @@ public sealed class SleeperEngine
         _host.AddCommand("drone", "CT drone scan for sleeper location (30s team cooldown).", CmdDrone);
         _host.AddCommand("jam", "T signal jammer to block CT intel and drone (30s team cooldown).", CmdJam);
         _host.AddCommand("suspect", "Vote a Terrorist as suspect to lift FF penalties. !suspect <name>", CmdSuspect);
-        _host.AddCommand("mode", "Show or set the ruleset (Admin). !mode infected", CmdMode);
+        _host.AddCommand("mode", "Show or set the ruleset (Admin). !mode infection", CmdMode);
+        _host.AddCommand("vote", "Vote on the next match's ruleset. !vote standard | !vote infection", CmdVote);
+        _host.AddCommand("forcemode", "Force the ruleset (Admin). !forcemode standard | infection", CmdForceMode);
     }
 
     // ---------- no teamkill kicks ----------
@@ -142,7 +151,7 @@ public sealed class SleeperEngine
     public void QueueMode(SleeperMode mode)
     {
         _pendingMode = mode;
-        Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset queued: {Yellow}{mode.ToString().ToLower()}{Default}. Applies next round.");
+        Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset queued: {Yellow}{ModeLabel(mode)}{Default}. Applies next round.");
     }
 
     private void CmdMode(CCSPlayerController p, CommandInfo info)
@@ -152,9 +161,9 @@ public sealed class SleeperEngine
         if (arg == null)
         {
             var suffix = _pendingMode.HasValue
-                ? $" (queued: {_pendingMode.Value.ToString().ToLowerInvariant()})"
+                ? $" (queued: {ModeLabel(_pendingMode.Value)})"
                 : "";
-            info.ReplyToCommand($"Current ruleset: {_mode.ToString().ToLowerInvariant()}{suffix}");
+            info.ReplyToCommand($"Current ruleset: {ModeLabel(_mode)}{suffix}");
             return;
         }
 
@@ -164,13 +173,12 @@ public sealed class SleeperEngine
             return;
         }
 
-        if (arg is not ("standard" or "infected"))
+        if (!TryParseMode(arg, out var target))
         {
-            info.ReplyToCommand("Unknown ruleset. Use standard or infected.");
+            info.ReplyToCommand("Unknown ruleset. Use standard or infection.");
             return;
         }
 
-        var target = arg == "infected" ? SleeperMode.Infected : SleeperMode.Standard;
         if (target == _mode && _pendingMode == null)
         {
             info.ReplyToCommand("Already on that ruleset.");
@@ -178,7 +186,140 @@ public sealed class SleeperEngine
         }
 
         _pendingMode = target;
-        Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset queued: {Yellow}{arg}{Default}. Applies next round.");
+        Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset queued: {Yellow}{ModeLabel(target)}{Default}. Applies next round.");
+    }
+
+    // ---------- end-of-match vote / admin force ----------
+
+    private static string ModeLabel(SleeperMode m) => m == SleeperMode.Infected ? "infection" : "standard";
+
+    private static bool TryParseMode(string arg, out SleeperMode mode)
+    {
+        mode = SleeperMode.Standard;
+        switch (arg?.Trim().ToLowerInvariant())
+        {
+            case "standard": case "regular": case "1": mode = SleeperMode.Standard; return true;
+            case "infection": case "infected": case "2": mode = SleeperMode.Infected; return true;
+            default: return false;
+        }
+    }
+
+    private static List<CCSPlayerController> HumanPlayers() =>
+        Utilities.GetPlayers().Where(x => x != null && x.IsValid && !x.IsBot).ToList();
+
+    private HookResult OnMatchEnd(EventCsWinPanelMatch e, GameEventInfo info)
+    {
+        StartModeVote();
+        return HookResult.Continue;
+    }
+
+    private void StartModeVote()
+    {
+        if (_voteActive) return;
+        _voteActive = true;
+        _modeVotes.Clear();
+        int gen = ++_voteGen;
+
+        Server.PrintToChatAll($" {Green}[Game]{Default} Vote for the next match's ruleset: {Yellow}!vote standard{Default} or {Yellow}!vote infection{Default} ({ModeVoteSeconds:0}s).");
+        _host.AddTimer(ModeVoteSeconds, () => FinishModeVote(gen, null));
+    }
+
+    private void CancelModeVote()
+    {
+        _voteActive = false;
+        _voteGen++;
+        _modeVotes.Clear();
+    }
+
+    private void FinishModeVote(int gen, SleeperMode? forced)
+    {
+        if (!_voteActive || gen != _voteGen) return;
+        _voteActive = false;
+        _voteGen++;
+
+        int regular = _modeVotes.Values.Count(v => v == SleeperMode.Standard);
+        int infected = _modeVotes.Values.Count(v => v == SleeperMode.Infected);
+        _modeVotes.Clear();
+
+        SleeperMode winner;
+        string how;
+        if (forced.HasValue) { winner = forced.Value; how = "forced by an admin"; }
+        else if (regular == infected)
+        {
+            winner = _pendingMode ?? _mode;
+            how = regular == 0 ? "no votes, keeping current ruleset" : $"tie {regular}-{infected}, keeping current ruleset";
+        }
+        else
+        {
+            winner = infected > regular ? SleeperMode.Infected : SleeperMode.Standard;
+            how = $"standard {regular} - infection {infected}";
+        }
+
+        SetNextMatchMode(winner);
+        Server.PrintToChatAll($" {Green}[Game]{Default} Next match: {Yellow}{ModeLabel(winner)}{Default} ({how}).");
+    }
+
+    // Queues the ruleset and persists it so it survives the map change.
+    private void SetNextMatchMode(SleeperMode mode)
+    {
+        _pendingMode = mode == _mode ? null : mode;
+        _cfg.ApplyModePreset(mode);
+        SleeperConfig.Save(_host.ModuleDirectory, _cfg);
+    }
+
+    private void CmdVote(CCSPlayerController p, CommandInfo info)
+    {
+        if (p == null || !p.IsValid) { info.ReplyToCommand("This command is in-game only."); return; }
+        if (!_voteActive) { info.ReplyToCommand("No ruleset vote is running. It opens when the match ends."); return; }
+
+        if (info.ArgCount < 2 || !TryParseMode(info.GetArg(1), out var choice))
+        {
+            info.ReplyToCommand("Usage: !vote standard | !vote infection");
+            return;
+        }
+
+        _modeVotes[p.Slot] = choice;
+        int regular = _modeVotes.Values.Count(v => v == SleeperMode.Standard);
+        int infected = _modeVotes.Values.Count(v => v == SleeperMode.Infected);
+        p.PrintToChat($" {Green}[Game]{Default} You voted {Yellow}{ModeLabel(choice)}{Default}. (standard {regular} - infection {infected})");
+
+        // Everyone has voted: no need to wait out the timer
+        var humans = HumanPlayers();
+        if (humans.Count > 0 && humans.All(h => _modeVotes.ContainsKey(h.Slot)))
+            FinishModeVote(_voteGen, null);
+    }
+
+    private void CmdForceMode(CCSPlayerController p, CommandInfo info)
+    {
+        if (p != null && !AdminManager.PlayerHasPermissions(p, "@css/generic"))
+        {
+            info.ReplyToCommand("You do not have permission to force the ruleset.");
+            return;
+        }
+
+        if (info.ArgCount < 2 || !TryParseMode(info.GetArg(1), out var target))
+        {
+            info.ReplyToCommand("Usage: !forcemode standard | !forcemode infection");
+            return;
+        }
+
+        if (_voteActive)
+        {
+            // Overrides the running vote
+            FinishModeVote(_voteGen, target);
+            return;
+        }
+
+        if (target == _mode && _pendingMode == null)
+        {
+            info.ReplyToCommand("Already on that ruleset.");
+            return;
+        }
+
+        _pendingMode = target;
+        _cfg.ApplyModePreset(target);
+        SleeperConfig.Save(_host.ModuleDirectory, _cfg);
+        Server.PrintToChatAll($" {Green}[Game]{Default} An admin forced the ruleset: {Yellow}{ModeLabel(target)}{Default}. Applies next round.");
     }
 
     // ---------- round flow ----------
@@ -187,6 +328,7 @@ public sealed class SleeperEngine
     {
         ApplyNoTeamkillKick();
         RestoreMaskedMoleName();
+        CancelModeVote();
 
         var rules = Utilities.GetGameRules();
         int currentPhase = rules?.GamePhase ?? 2;
@@ -202,7 +344,7 @@ public sealed class SleeperEngine
             _cfg.ApplyModePreset(_mode);
             SleeperConfig.Save(_host.ModuleDirectory, _cfg);
             _pendingMode = null;
-            Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset is now {Yellow}{_mode.ToString().ToLowerInvariant()}{Default}.");
+            Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset is now {Yellow}{ModeLabel(_mode)}{Default}.");
         }
 
         _roundGen++;
@@ -1130,7 +1272,7 @@ public sealed class SleeperEngine
                     _infections++;
                     _bots?.OnMoleInfected(killer);
                     if (!killer.IsBot)
-                        killer.PrintToChat($" {Red}[INFECTED]{Default} The role is yours now. You are the sleeper.");
+                        killer.PrintToChat($" {Red}[INFECTION]{Default} The role is yours now. You are the sleeper.");
                     Server.PrintToChatAll($" {Green}[Game]{Default} The sleeper has passed to another T.");
                 });
                 return HookResult.Continue;
@@ -1179,6 +1321,7 @@ public sealed class SleeperEngine
         if (_maskedMole != null && slot == _maskedMole.Slot) { _maskedMole = null; _maskedMoleOriginalName = null; }
 
         _suspectVotes.Remove(slot);
+        _modeVotes.Remove(slot);
         foreach (var key in _suspectVotes.Where(kv => kv.Value == slot).Select(kv => kv.Key).ToList())
             _suspectVotes.Remove(key);
         if (_markedSuspect != null && slot == _markedSuspect.Slot) _markedSuspect = null;
@@ -1222,7 +1365,9 @@ public sealed class SleeperEngine
             "!jam [T-Side Only] - Blocks CT !intel and !drone commands for 10 seconds on a shared 30-second Terrorist cooldown.",
             "!suspect <name> [T-Side Only] - Lets alive Terrorists vote on a player to lift all friendly-fire penalties against them once a majority agrees.",
             "!intel [CT-Side Only] - Shows the usernames of the Sleeper and the Decoy in a random order without revealing which is which.",
-            "!drone [CT-Side Only] - Reveals the Sleeper's current map callout (or reports if they are dead or jammed) on a shared 30-second Counter-Terrorist cooldown."
+            "!drone [CT-Side Only] - Reveals the Sleeper's current map callout (or reports if they are dead or jammed) on a shared 30-second Counter-Terrorist cooldown.",
+            "!vote <standard|infection> - Vote on the next match's ruleset while the end-of-match vote is open.",
+            "!forcemode <standard|infection> [Admin] - Forces the ruleset (overrides an open vote)."
         };
 
         if (p != null && p.IsValid)
