@@ -365,7 +365,7 @@ public sealed class SleeperEngine
             _decoy = decoyPool[Random.Shared.Next(decoyPool.Count)];
             if (!_decoy.IsBot)
             {
-                _decoy.PrintToChat($" {Orange}[DECOY]{Default} You are the {Orange}DECOY{Default}. " +
+                _decoy.PrintToChat($" {Orange}[Game]{Default} You are the {Orange}DECOY{Default}. " +
                                    $"Hold {Yellow}E{Default} on the bomb for {_cfg.DecoyCap:0}s — it looks identical but never finishes.");
             }
         }
