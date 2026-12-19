@@ -5,6 +5,7 @@ using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Entities.Constants;
 using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
 using CounterStrikeSharp.API.Modules.Utils;
+using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -89,6 +90,23 @@ public sealed class SleeperEngine
         _bots = new SleeperBotAI(_host, this, _cfg);
 
         ApplyNoTeamkillKick();
+
+        // Diagnostic entity spawn logger for CopyExistingEntity crashes
+        _host.RegisterListener<Listeners.OnEntitySpawned>(ent =>
+        {
+            if (ent == null || !ent.IsValid) return;
+            var name = ent.DesignerName ?? "";
+            if (name.StartsWith("weapon_") || name.Contains("c4") || name.Contains("projectile"))
+            {
+                try
+                {
+                    File.AppendAllText(
+                        Path.Combine(_host.ModuleDirectory, "sleeper_entlog.txt"),
+                        $"{DateTime.Now:HH:mm:ss.fff} SPAWN idx={ent.Index} name={name}\n");
+                }
+                catch { }
+            }
+        });
 
         _host.RegisterEventHandler<EventRoundStart>(OnRoundStart);
         _host.RegisterEventHandler<EventRoundFreezeEnd>(OnFreezeEnd);
@@ -278,9 +296,14 @@ public sealed class SleeperEngine
 
         try
         {
-            if (currentC4.IsValid)
-                currentC4.AcceptInput("Kill");
-            target.GiveNamedItem("weapon_c4");
+            currentCarrier.RemoveItemByDesignerName("weapon_c4");
+            int targetSlot = target.Slot;
+            Server.NextFrame(() =>
+            {
+                if (!_roundLive) return;
+                var t = Utilities.GetPlayers().FirstOrDefault(p => p != null && p.IsValid && p.Slot == targetSlot && p.TeamNum == 2 && Alive(p));
+                if (t != null) t.GiveNamedItem("weapon_c4");
+            });
             Log($"Bomb fairly assigned on spawn to {target.PlayerName} (bot={target.IsBot})");
         }
         catch (Exception ex)
@@ -403,9 +426,14 @@ public sealed class SleeperEngine
 
         try
         {
-            if (c4.IsValid)
-                c4.AcceptInput("Kill");
-            sleeper.GiveNamedItem("weapon_c4");
+            carrier.RemoveItemByDesignerName("weapon_c4");
+            int sleeperSlot = sleeper.Slot;
+            Server.NextFrame(() =>
+            {
+                if (!_roundLive) return;
+                var s = Utilities.GetPlayers().FirstOrDefault(p => p != null && p.IsValid && p.Slot == sleeperSlot && p.TeamNum == 2 && Alive(p));
+                if (s != null) s.GiveNamedItem("weapon_c4");
+            });
             if (!sleeper.IsBot)
                 sleeper.PrintToChat($" {Green}[Game]{Default} You lifted the bomb off {Yellow}{carrier.PlayerName}{Default}'s back.");
             Log($"Sleeper {sleeper.PlayerName} stole C4 from {carrier.PlayerName}");
@@ -1599,6 +1627,7 @@ public sealed class SleeperEngine
                $"<font class='fontSize-s' color='#b0b0b0'>{progress:0.0}s</font>";
     }
 
+    private const bool EnableSleeperGloves = false; // Set true after confirming the crash is gone
     private static readonly bool DebugLogging = true;
 
     private static void Log(string msg)
@@ -1611,6 +1640,7 @@ public sealed class SleeperEngine
 
     private void Gear(CCSPlayerController p)
     {
+        if (!EnableSleeperGloves) return;
         if (p == null || !p.IsValid || !Alive(p)) { Log("Gear skipped: player invalid or dead"); return; }
         var pawn = P(p);
         if (pawn == null) { Log("Gear skipped: no pawn"); return; }
@@ -1696,10 +1726,10 @@ public sealed class SleeperEngine
         pawn.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},0");
         _host.AddTimer(0.2f, () =>
         {
-            if (p == null || !p.IsValid || !Alive(p)) return;
+            if (!_roundLive || p == null || !p.IsValid || !Alive(p)) return;
             if (_mole == null || p.Slot != _mole.Slot) return;
             var pw = P(p);
-            if (pw == null || !pw.IsValid) return;
+            if (pw == null || !pw.IsValid || pw.LifeState != (byte)LifeState_t.LIFE_ALIVE) return;
             pw.AcceptInput("SetBodygroup", value: $"{GloveBodygroup},1");
         });
     }
