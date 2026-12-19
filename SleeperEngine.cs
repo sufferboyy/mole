@@ -5,6 +5,7 @@ using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Entities.Constants;
 using CounterStrikeSharp.API.Modules.Memory;
 using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
+using CounterStrikeSharp.API.Modules.Timers;
 using CounterStrikeSharp.API.Modules.Utils;
 using System.IO;
 using System.Net;
@@ -28,6 +29,22 @@ public sealed class SleeperEngine
     private bool _voteActive;
     private int _voteGen;
     private readonly Dictionary<int, SleeperMode> _modeVotes = new();
+
+    // End-of-match map vote (runs after the victory screen)
+    private const float MapVoteDelay = 9f;
+    private const float MapVoteSeconds = 15f;
+    private const int MapVoteChoices = 5;
+    private bool _mapVoteActive;
+    private int _mapVoteGen;
+    private bool _mapChangeQueued;
+    private readonly List<string> _mapVoteOptions = new();
+    private readonly Dictionary<int, int> _mapVotes = new();
+
+    private static readonly string[] DefaultMapPool =
+    {
+        "de_dust2", "de_mirage", "de_inferno", "de_nuke", "de_overpass",
+        "de_ancient", "de_anubis", "de_vertigo", "de_train"
+    };
 
     private CCSPlayerController _mole;
     private CCSPlayerController _gameMole;   // the sleeper for the whole game; survives deaths and rounds
@@ -67,8 +84,6 @@ public sealed class SleeperEngine
     private float _meetCooldownUntil;
     private const float MeetCooldownSeconds = 120f;
     private const double MeetDecoyLeakChance = 0.20;
-    private int _lastMeetHandledTick = -1;
-    private int _lastMeetHandledSlot = -1;
     private const int MatchMaxRounds = 3;
     private bool _sleeperRevealedThisMatch;
     private string _lastSleeperRealName;
@@ -137,6 +152,9 @@ public sealed class SleeperEngine
             }
         });
 
+        // Human !meet lines are intercepted here so the raw command never echoes to chat
+        _host.RegisterListener<Listeners.OnClientCommand>(OnClientCommand);
+
         _host.RegisterEventHandler<EventRoundStart>(OnRoundStart);
         _host.RegisterEventHandler<EventRoundFreezeEnd>(OnFreezeEnd);
         _host.RegisterEventHandler<EventBombPlanted>(OnBombPlanted);
@@ -152,27 +170,51 @@ public sealed class SleeperEngine
 
         _host.AddCommand("help", "Displays all Chat Commands and their functions.", CmdHelp);
         _host.AddCommand("whoami", "Check your role.", CmdWhoAmI);
-        _host.AddCommand("meet", "CT-only: tell the Sleeper where to meet (!meet <location>). 20% chance the Decoy gets it.", CmdMeet);
         _host.AddCommand("drone", "CT drone scan for sleeper and decoy locations without revealing who is who (30s team cooldown).", CmdDrone);
         _host.AddCommand("jam", "T signal jammer to block CT meet and drone (30s team cooldown).", CmdJam);
         _host.AddCommand("sus", "Vote a Terrorist as suspect to lift FF penalties. !sus <name>", CmdSuspect);
         _host.AddCommand("mode", "Show or set the ruleset (Admin). !mode infection", CmdMode);
         _host.AddCommand("vote", "Vote on the next match's ruleset. !vote standard | !vote infection", CmdVote);
+        _host.AddCommand("mapvote", "Vote for the next map after the match ends. !mapvote <number>", CmdMapVote);
         _host.AddCommand("forcemode", "Force the ruleset (Admin). !forcemode standard | infection", CmdForceMode);
 
-        _host.AddCommandListener("say", OnMeetChatListener, HookMode.Pre);
-        _host.AddCommandListener("say_team", OnMeetChatListener, HookMode.Pre);
-
         VirtualFunctions.CBaseEntity_TakeDamageOldFunc.Hook(OnTakeDamagePre, HookMode.Pre);
+
+        // Keep every player's name visible across both teams
+        Server.ExecuteCommand("mp_radar_showall 1");
+        _host.AddTimer(0.2f, ForceNamesVisible, TimerFlags.REPEAT);
     }
 
     // Call from the plugin's Unload so a hot reload does not stack hooks or leave glow entities behind
     public void Unload()
     {
         try { VirtualFunctions.CBaseEntity_TakeDamageOldFunc.Unhook(OnTakeDamagePre, HookMode.Pre); } catch { }
-        try { _host.RemoveCommandListener("say", OnMeetChatListener, HookMode.Pre); } catch { }
-        try { _host.RemoveCommandListener("say_team", OnMeetChatListener, HookMode.Pre); } catch { }
+        try { _host.RemoveListener<Listeners.OnClientCommand>(OnClientCommand); } catch { }
         RemoveSuspectGlow();
+    }
+
+    // ---------- cross-team name visibility ----------
+
+    // Marks every live pawn as spotted each tick so overhead names (and radar dots) show for both teams.
+    private void ForceNamesVisible()
+    {
+        foreach (var p in Utilities.GetPlayers())
+        {
+            if (p == null || !p.IsValid) continue;
+            var pawn = P(p);
+            if (pawn == null || !pawn.IsValid || pawn.Health <= 0) continue;
+
+            try
+            {
+                var spotted = pawn.EntitySpottedState;
+                if (spotted != null && !spotted.Spotted)
+                {
+                    spotted.Spotted = true;
+                    Dirty(pawn, "CBaseEntity", "m_entitySpottedState");
+                }
+            }
+            catch { }
+        }
     }
 
     // ---------- match length ----------
@@ -352,6 +394,7 @@ public sealed class SleeperEngine
         TryRevealSleeperAtMatchEnd(force: true);
         _gameMole = null;
         StartModeVote();
+        ScheduleMapVote();
         return HookResult.Continue;
     }
 
@@ -431,6 +474,137 @@ public sealed class SleeperEngine
             FinishModeVote(_voteGen, null);
     }
 
+    // ---------- end-of-match map vote ----------
+
+    // Reads the pool from mapvote.txt next to the plugin, creating it with defaults on first run.
+    private List<string> LoadMapPool()
+    {
+        string path = Path.Combine(_host.ModuleDirectory, "mapvote.txt");
+        var maps = new List<string>();
+
+        try
+        {
+            if (File.Exists(path))
+            {
+                foreach (var raw in File.ReadAllLines(path))
+                {
+                    var line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith("//")) continue;
+                    maps.Add(line);
+                }
+            }
+            else
+            {
+                maps.AddRange(DefaultMapPool);
+                try { File.WriteAllLines(path, DefaultMapPool); } catch { }
+            }
+        }
+        catch { }
+
+        if (maps.Count == 0) maps.AddRange(DefaultMapPool);
+
+        string current = "";
+        try { current = Server.MapName ?? ""; } catch { }
+        maps = maps
+            .Where(m => !string.Equals(m, current, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (maps.Count == 0)
+            maps.AddRange(DefaultMapPool.Where(m => !string.Equals(m, current, StringComparison.OrdinalIgnoreCase)));
+
+        return maps;
+    }
+
+    // Waits out the victory screen before opening the map vote.
+    private void ScheduleMapVote()
+    {
+        if (_mapChangeQueued) return;
+        int gen = ++_mapVoteGen;
+        _host.AddTimer(MapVoteDelay, () =>
+        {
+            if (gen != _mapVoteGen) return;
+            StartMapVote(gen);
+        });
+    }
+
+    private void StartMapVote(int gen)
+    {
+        if (gen != _mapVoteGen || _mapChangeQueued) return;
+
+        var pool = LoadMapPool().OrderBy(_ => Random.Shared.Next()).Take(MapVoteChoices).ToList();
+        if (pool.Count == 0) return;
+
+        _mapVoteOptions.Clear();
+        _mapVoteOptions.AddRange(pool);
+        _mapVotes.Clear();
+        _mapVoteActive = true;
+
+        Server.PrintToChatAll($" {Green}[Game]{Default} Vote for the next map: {Yellow}!mapvote <number>{Default} ({MapVoteSeconds:0}s).");
+        for (int i = 0; i < _mapVoteOptions.Count; i++)
+            Server.PrintToChatAll($" {Yellow}{i + 1}.{Default} {_mapVoteOptions[i]}");
+
+        _host.AddTimer(MapVoteSeconds, () => FinishMapVote(gen));
+    }
+
+    private void FinishMapVote(int gen)
+    {
+        if (gen != _mapVoteGen || !_mapVoteActive) return;
+        _mapVoteActive = false;
+
+        string winner = null;
+        if (_mapVotes.Count > 0)
+        {
+            var top = _mapVotes
+                .GroupBy(kv => kv.Value)
+                .Select(g => new { Index = g.Key, Count = g.Count() })
+                .OrderByDescending(x => x.Count)
+                .ThenBy(_ => Random.Shared.Next())
+                .FirstOrDefault();
+
+            if (top != null && top.Index >= 0 && top.Index < _mapVoteOptions.Count)
+                winner = _mapVoteOptions[top.Index];
+        }
+
+        if (winner == null && _mapVoteOptions.Count > 0)
+            winner = _mapVoteOptions[Random.Shared.Next(_mapVoteOptions.Count)];
+
+        if (string.IsNullOrWhiteSpace(winner)) return;
+
+        _mapChangeQueued = true;
+        _mapVoteOptions.Clear();
+        _mapVotes.Clear();
+
+        Server.PrintToChatAll($" {Green}[Game]{Default} Next map: {Yellow}{winner}{Default}. Changing map...");
+        _host.AddTimer(3f, () =>
+        {
+            try { Server.ExecuteCommand($"changelevel {winner}"); } catch { }
+        });
+    }
+
+    private void CmdMapVote(CCSPlayerController p, CommandInfo info)
+    {
+        if (p == null || !p.IsValid) { info.ReplyToCommand("This command is in-game only."); return; }
+        if (!_mapVoteActive || _mapVoteOptions.Count == 0)
+        {
+            p.PrintToChat($" {Green}[Game]{Default} No map vote is running. It opens after the victory screen.");
+            return;
+        }
+
+        if (info.ArgCount < 2 || !int.TryParse(info.ArgString.Trim(), out int n) || n < 1 || n > _mapVoteOptions.Count)
+        {
+            p.PrintToChat($" {Green}[Game]{Default} Usage: !mapvote <1-{_mapVoteOptions.Count}>");
+            return;
+        }
+
+        _mapVotes[p.Slot] = n - 1;
+        p.PrintToChat($" {Green}[Game]{Default} You voted {Yellow}{_mapVoteOptions[n - 1]}{Default}.");
+
+        var humans = HumanPlayers();
+        if (humans.Count > 0 && humans.All(h => _mapVotes.ContainsKey(h.Slot)))
+            FinishMapVote(_mapVoteGen);
+    }
+
     private void CmdForceMode(CCSPlayerController p, CommandInfo info)
     {
         if (p != null && !AdminManager.PlayerHasPermissions(p, "@css/generic"))
@@ -472,6 +646,13 @@ public sealed class SleeperEngine
         ApplyMatchRules();
         RestoreMaskedMoleName();
         CancelModeVote();
+
+        // A fresh round means no map vote can still be pending
+        _mapVoteActive = false;
+        _mapVoteGen++;
+        _mapChangeQueued = false;
+        _mapVoteOptions.Clear();
+        _mapVotes.Clear();
 
         var rules = Utilities.GetGameRules();
         int currentPhase = rules?.GamePhase ?? 2;
@@ -1695,6 +1876,7 @@ public sealed class SleeperEngine
 
         _suspectVotes.Remove(slot);
         _modeVotes.Remove(slot);
+        _mapVotes.Remove(slot);
         foreach (var key in _suspectVotes.Where(kv => kv.Value == slot).Select(kv => kv.Key).ToList())
             _suspectVotes.Remove(key);
         if (_markedSuspect != null && slot == _markedSuspect.Slot) _markedSuspect = null;
@@ -1738,9 +1920,10 @@ public sealed class SleeperEngine
             "!whoami - Privately tells you your current role (Sleeper, Decoy, Terrorist, or Counter Terrorist).",
             "!jam [T-Side Only] - Blocks CT !meet and !drone commands for 10 seconds on a shared 30-second Terrorist cooldown.",
             "!sus <name> [T-Side Only] - Lets alive Terrorists vote on a player to lift all friendly-fire penalties against them once a majority agrees.",
-            "!meet <location> [CT-Side Only] - Silently tells the Sleeper where CTs want to meet (20% chance the Decoy gets it; 2m shared CT cooldown).",
+            "!meet <location> [CT-Side Only] - Tells the Sleeper where to meet. Typos are auto-corrected to the nearest callout; 2 minute shared CT cooldown.",
             "!drone [CT-Side Only] - Reveals the Sleeper's and Decoy's current map callouts without revealing who is who (30s shared CT cooldown).",
             "!vote <standard|infection> - Vote on the next match's ruleset while the end-of-match vote is open.",
+            "!mapvote <number> - Vote for the next map once the victory screen has passed.",
             "!forcemode <standard|infection> [Admin] - Forces the ruleset (overrides an open vote)."
         };
 
@@ -1775,52 +1958,41 @@ public sealed class SleeperEngine
         return string.IsNullOrWhiteSpace(s) ? null : s;
     }
 
-    private HookResult OnMeetChatListener(CCSPlayerController p, CommandInfo info)
+    // Intercepts say/say_team so a typed !meet never echoes to chat.
+    private HookResult OnClientCommand(int playerSlot, string command, string argString)
     {
-        try
-        {
-            string raw = info.ArgCount > 1 ? info.GetArg(1) : info.ArgString;
-            if (string.IsNullOrWhiteSpace(raw)) return HookResult.Continue;
-
-            string trimmed = raw.Trim().Trim('"', '\'').Trim();
-            bool isMeet = trimmed.Equals("!meet", StringComparison.OrdinalIgnoreCase)
-                || trimmed.Equals("/meet", StringComparison.OrdinalIgnoreCase)
-                || trimmed.StartsWith("!meet ", StringComparison.OrdinalIgnoreCase)
-                || trimmed.StartsWith("/meet ", StringComparison.OrdinalIgnoreCase);
-
-            if (!isMeet) return HookResult.Continue;
-
-            string arg = trimmed.Length > 5 ? trimmed.Substring(5).Trim() : "";
-            if (p != null && p.IsValid)
-            {
-                _lastMeetHandledTick = Server.TickCount;
-                _lastMeetHandledSlot = p.Slot;
-                HandleMeetCommand(p, arg);
-            }
-
-            // Suppress the chat message so nobody sees "Player: !meet ..."
-            return HookResult.Handled;
-        }
-        catch
-        {
+        if (!string.Equals(command, "say", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(command, "say_team", StringComparison.OrdinalIgnoreCase))
             return HookResult.Continue;
-        }
+
+        var raw = (argString ?? "").Trim();
+        if (raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"')
+            raw = raw.Substring(1, raw.Length - 2).Trim();
+
+        bool bang = raw.StartsWith("!meet", StringComparison.OrdinalIgnoreCase);
+        bool dot = raw.StartsWith(".meet", StringComparison.OrdinalIgnoreCase);
+        if (!bang && !dot) return HookResult.Continue;
+
+        // Guard against "!meeting"
+        if (raw.Length > 5 && !char.IsWhiteSpace(raw[5])) return HookResult.Continue;
+
+        var player = Utilities.GetPlayerFromSlot(playerSlot);
+        if (player == null || !player.IsValid) return HookResult.Continue;
+
+        string rest = raw.Length > 5 ? raw.Substring(5).Trim() : "";
+        HandleMeetChat(player, rest);
+        return HookResult.Stop;
     }
 
-    private void CmdMeet(CCSPlayerController p, CommandInfo info)
+    private void HandleMeetChat(CCSPlayerController p, string rawLocation)
     {
         if (p == null || !p.IsValid) return;
 
-        // Skip duplicate firing when already handled by the silent say/say_team listener
-        if (_lastMeetHandledTick == Server.TickCount && _lastMeetHandledSlot == p.Slot)
+        if (p.TeamNum != 3)
+        {
+            p.PrintToChat($" {Green}[Game]{Default} !meet is Counter-Terrorist only.");
             return;
-
-        HandleMeetCommand(p, info.ArgCount > 1 ? info.ArgString : null);
-    }
-
-    private void HandleMeetCommand(CCSPlayerController p, string rawLocation)
-    {
-        if (p == null || !p.IsValid || p.TeamNum != 3) return;
+        }
 
         if (!_roundLive || !_rolesAssigned)
         {
@@ -1836,18 +2008,14 @@ public sealed class SleeperEngine
             return;
         }
 
-        var cleaned = CleanMeetLocation(rawLocation);
-        if (cleaned == null)
+        var location = CleanMeetLocation(rawLocation);
+        if (location == null)
         {
             p.PrintToChat($" {Green}[Game]{Default} Usage: !meet <location> (e.g. long doors, mid, b site)");
             return;
         }
 
-        string corrected = cleaned;
-        if (_bots != null)
-            corrected = _bots.AutoCorrectCallout(cleaned);
-
-        ExecuteMeetInternal(p, corrected, out bool jammed);
+        ExecuteMeetInternal(p, location, out bool jammed);
         if (jammed)
             p.PrintToChat($" {Red}[Game]{Default} Signal jammed.");
     }
@@ -1867,28 +2035,41 @@ public sealed class SleeperEngine
             return true;
         }
 
-        string corrected = _bots != null ? _bots.AutoCorrectCallout(clean) : clean;
-        ExecuteMeetInternal(bot, corrected, out jammed);
+        ExecuteMeetInternal(bot, clean, out jammed);
         return true;
     }
 
-    private void ExecuteMeetInternal(CCSPlayerController sender, string location, out bool jammed)
+    private void ExecuteMeetInternal(CCSPlayerController sender, string rawLocation, out bool jammed)
     {
+        jammed = false;
+        if (sender == null || !sender.IsValid) return;
+
         var now = Server.CurrentTime;
+
+        // Correct whatever was typed into the nearest real callout, and take its position.
+        string canonical = null;
+        Vector pos = null;
+        _bots?.TryAutocorrectMeetLocation(rawLocation, sender, out canonical, out pos);
+        if (string.IsNullOrWhiteSpace(canonical))
+            canonical = CleanMeetLocation(rawLocation);
+        if (string.IsNullOrWhiteSpace(canonical)) return;
+
         _meetCooldownUntil = now + MeetCooldownSeconds;
 
         if (now < _jamUntil)
         {
             jammed = true;
-            _bots?.OnMeetCommandUsed(sender, jammed: true, location, recipient: null, toDecoy: false);
+            _bots?.OnMeetCommandUsed(sender, true, canonical, null, false, pos);
             return;
         }
 
-        jammed = false;
-
-        // Confirm privately to the sender only (CTs do not respond to !meet)
-        if (!sender.IsBot)
-            sender.PrintToChat($" {Green}[Game]{Default} Sent silently: meet at {Yellow}{location}{Default}. (2m CT cooldown started)");
+        foreach (var ct in Utilities.GetPlayers().Where(x => x != null && x.IsValid && x.TeamNum == 3 && !x.IsBot))
+        {
+            if (ct.Slot == sender.Slot)
+                ct.PrintToChat($" {Green}[Game]{Default} Sent: meet at {Yellow}{canonical}{Default}.");
+            else
+                ct.PrintToChat($" {Green}[Game]{Default} {Yellow}{sender.PlayerName}{Default} sent meet location: {Yellow}{canonical}{Default}.");
+        }
 
         bool moleAlive = _mole != null && _mole.IsValid && Alive(_mole) && _mole.TeamNum == 2;
         bool decoyAlive = _decoy != null && _decoy.IsValid && Alive(_decoy) && _decoy.TeamNum == 2;
@@ -1908,9 +2089,9 @@ public sealed class SleeperEngine
         }
 
         if (recipient != null && !recipient.IsBot)
-            recipient.PrintToChat($" {LightBlue}[COMMS]{Default} The CTs want to meet at {Yellow}{location}{Default}.");
+            recipient.PrintToChat($" {LightBlue}[COMMS]{Default} The CTs want to meet at {Yellow}{canonical}{Default}.");
 
-        _bots?.OnMeetCommandUsed(sender, jammed: false, location, recipient, toDecoy);
+        _bots?.OnMeetCommandUsed(sender, false, canonical, recipient, toDecoy, pos);
     }
 
     private void BuildDroneReport(out List<string> places, out int deceasedCount, out bool allDead)
