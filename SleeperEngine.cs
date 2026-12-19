@@ -24,13 +24,11 @@ public sealed class SleeperEngine
     private SleeperMode _mode = SleeperMode.Standard;
     private SleeperMode? _pendingMode;
 
-    // End-of-match ruleset vote
     private const float ModeVoteSeconds = 12f;
     private bool _voteActive;
     private int _voteGen;
     private readonly Dictionary<int, SleeperMode> _modeVotes = new();
 
-    // End-of-match map vote (runs after the victory screen)
     private const float MapVoteDelay = 9f;
     private const float MapVoteSeconds = 15f;
     private const int MapVoteChoices = 5;
@@ -46,7 +44,7 @@ public sealed class SleeperEngine
     };
 
     private CCSPlayerController _mole;
-    private CCSPlayerController _gameMole;   // the sleeper for the whole game; survives deaths and rounds
+    private CCSPlayerController _gameMole;
     private CCSPlayerController _nextMole;
     private CCSPlayerController _decoy;
     private ulong _lastMoleId;
@@ -64,13 +62,16 @@ public sealed class SleeperEngine
     private bool _roundEnded;
     private bool _bombDistributed;
 
-    // Plant diagnostics: which slots hold a C4 the plugin re-created (fair distribution or steal)
     private readonly HashSet<int> _c4Recreated = new();
     private readonly Dictionary<int, float> _plantDiagAt = new();
     private int _ctScoreAtWin = -1;
     private int _sleeperCtBonus;
     private int _bonusGamePhase = -1;
     private int _roundGen;
+
+    // Lowest CT score we have ever awarded ourselves; re-asserted so an engine
+    // score recalculation can never erase a Sleeper-defuse point.
+    private int _ctScoreFloor = -1;
 
     private bool _moleWonRound;
     private CCSPlayerController _maskedMole;
@@ -92,11 +93,9 @@ public sealed class SleeperEngine
     private readonly Dictionary<int, int> _suspectVotes = new();
     private CCSPlayerController _markedSuspect;
 
-    // T spawn protection: Ts cannot damage each other for this long after buy time ends
     private const float TImmunitySeconds = 30f;
     private float _tImmuneUntil;
 
-    // Glow on the suspected T, visible to Terrorists only
     private CDynamicProp _glowRelay;
     private CDynamicProp _glowProp;
     private int _glowSlot = -1;
@@ -104,7 +103,6 @@ public sealed class SleeperEngine
     public SleeperMode Mode => _mode;
     public SleeperMode? PendingMode => _pendingMode;
 
-    // Internal read-only surface for SleeperBotAI
     internal bool IsRoundLive => _roundLive;
     internal bool IsMoleWonRound => _moleWonRound;
     internal float CurrentTime => Server.CurrentTime;
@@ -130,11 +128,11 @@ public sealed class SleeperEngine
             : SleeperMode.Standard;
 
         _bots = new SleeperBotAI(_host, this, _cfg);
+        _ctScoreFloor = -1;
 
         ApplyNoTeamkillKick();
         ApplyMatchRules();
 
-        // Diagnostic entity spawn logger for CopyExistingEntity crashes
         _host.RegisterListener<Listeners.OnEntitySpawned>(ent =>
         {
             if (ent == null || !ent.IsValid) return;
@@ -151,7 +149,6 @@ public sealed class SleeperEngine
             }
         });
 
-        // Human !meet lines are intercepted on say/say_team so the raw command never echoes to chat.
         _host.AddCommandListener("say", OnClientSay, HookMode.Pre);
         _host.AddCommandListener("say_team", OnClientSay, HookMode.Pre);
 
@@ -180,12 +177,10 @@ public sealed class SleeperEngine
 
         VirtualFunctions.CBaseEntity_TakeDamageOldFunc.Hook(OnTakeDamagePre, HookMode.Pre);
 
-        // Keep every player's name visible across both teams
         Server.ExecuteCommand("mp_radar_showall 1");
         _host.AddTimer(0.2f, ForceNamesVisible, TimerFlags.REPEAT);
     }
 
-    // Call from the plugin's Unload so a hot reload does not stack hooks or leave glow entities behind
     public void Unload()
     {
         try { VirtualFunctions.CBaseEntity_TakeDamageOldFunc.Unhook(OnTakeDamagePre, HookMode.Pre); } catch { }
@@ -194,9 +189,6 @@ public sealed class SleeperEngine
         RemoveSuspectGlow();
     }
 
-    // ---------- cross-team name visibility ----------
-
-    // Marks every live pawn as spotted each tick so overhead names (and radar dots) show for both teams.
     private void ForceNamesVisible()
     {
         foreach (var p in Utilities.GetPlayers())
@@ -218,10 +210,6 @@ public sealed class SleeperEngine
         }
     }
 
-    // ---------- match length ----------
-
-    // 3 rounds, no halftime (the sleeper stays on T all game), no overtime.
-    // Re-applied every round because the gamemode config reloads on map change.
     private static void ApplyMatchRules()
     {
         Server.ExecuteCommand($"mp_maxrounds {MatchMaxRounds}");
@@ -230,10 +218,6 @@ public sealed class SleeperEngine
         Server.ExecuteCommand("mp_match_can_clinch 1");
     }
 
-    // ---------- T spawn protection ----------
-
-    // Blocks T-on-T damage until the protection window closes, so the sleeper cannot wipe the team early.
-    // Self damage and damage from CTs are untouched.
     private HookResult OnTakeDamagePre(DynamicHook hook)
     {
         try
@@ -256,8 +240,6 @@ public sealed class SleeperEngine
         return HookResult.Continue;
     }
 
-    // ---------- suspect glow ----------
-
     private void RemoveSuspectGlow()
     {
         try { if (_glowProp != null && _glowProp.IsValid) _glowProp.Remove(); } catch { }
@@ -267,7 +249,6 @@ public sealed class SleeperEngine
         _glowSlot = -1;
     }
 
-    // Outlines the majority-suspected T through walls. GlowTeam = 2 means only Terrorists see it.
     private void RefreshSuspectGlow()
     {
         try
@@ -319,8 +300,6 @@ public sealed class SleeperEngine
         }
     }
 
-    // ---------- no teamkill kicks ----------
-
     private static void ApplyNoTeamkillKick()
     {
         Server.ExecuteCommand("mp_autokick 0");
@@ -328,8 +307,6 @@ public sealed class SleeperEngine
         Server.ExecuteCommand("mp_td_dmgtowarn 999999");
         Server.ExecuteCommand("mp_td_spawndmgthreshold 999999");
     }
-
-    // ---------- mode ----------
 
     public void QueueMode(SleeperMode mode)
     {
@@ -371,8 +348,6 @@ public sealed class SleeperEngine
         _pendingMode = target;
         Server.PrintToChatAll($" {Green}[Game]{Default} Ruleset queued: {Yellow}{ModeLabel(target)}{Default}. Applies next round.");
     }
-
-    // ---------- end-of-match vote / admin force ----------
 
     private static string ModeLabel(SleeperMode m) => m == SleeperMode.Infected ? "infection" : "standard";
 
@@ -445,7 +420,6 @@ public sealed class SleeperEngine
         Server.PrintToChatAll($" {Green}[Game]{Default} Next match: {Yellow}{ModeLabel(winner)}{Default} ({how}).");
     }
 
-    // Queues the ruleset and persists it so it survives the map change.
     private void SetNextMatchMode(SleeperMode mode)
     {
         _pendingMode = mode == _mode ? null : mode;
@@ -469,15 +443,11 @@ public sealed class SleeperEngine
         int infected = _modeVotes.Values.Count(v => v == SleeperMode.Infected);
         p.PrintToChat($" {Green}[Game]{Default} You voted {Yellow}{ModeLabel(choice)}{Default}. (standard {regular} - infection {infected})");
 
-        // Everyone has voted: no need to wait out the timer
         var humans = HumanPlayers();
         if (humans.Count > 0 && humans.All(h => _modeVotes.ContainsKey(h.Slot)))
             FinishModeVote(_voteGen, null);
     }
 
-    // ---------- end-of-match map vote ----------
-
-    // Reads the pool from mapvote.txt next to the plugin, creating it with defaults on first run.
     private List<string> LoadMapPool()
     {
         string path = Path.Combine(_host.ModuleDirectory, "mapvote.txt");
@@ -517,7 +487,6 @@ public sealed class SleeperEngine
         return maps;
     }
 
-    // Waits out the victory screen before opening the map vote.
     private void ScheduleMapVote()
     {
         if (_mapChangeQueued) return;
@@ -622,7 +591,6 @@ public sealed class SleeperEngine
 
         if (_voteActive)
         {
-            // Overrides the running vote
             FinishModeVote(_voteGen, target);
             return;
         }
@@ -648,7 +616,6 @@ public sealed class SleeperEngine
         RestoreMaskedMoleName();
         CancelModeVote();
 
-        // A fresh round means no map vote can still be pending
         _mapVoteActive = false;
         _mapVoteGen++;
         _mapChangeQueued = false;
@@ -663,15 +630,14 @@ public sealed class SleeperEngine
             _sleeperCtBonus = 0;
             _bonusGamePhase = currentPhase;
         }
+        if (isNewMatch) _ctScoreFloor = -1;
 
-        // Clear stale bomb flags left by a prior Sleeper defusal/round end so round 2+ planting never aborts
         if (rules != null)
         {
             try { rules.BombPlanted = false; } catch { }
             try { rules.BombDefused = false; } catch { }
         }
 
-        // Clear any leftover defuser/lock flags on player pawns
         foreach (var pl in Utilities.GetPlayers().Where(x => x != null && x.IsValid))
             ResetPawnPlantDefuseState(P(pl));
 
@@ -705,7 +671,6 @@ public sealed class SleeperEngine
         RemoveSuspectGlow();
         _infections = 0; _assignTries = 0; _roundLive = true;
 
-        // New game (round counter back at 0, or warmup): the sleeper gets re-rolled
         if (isNewMatch)
         {
             _gameMole = null;
@@ -713,18 +678,45 @@ public sealed class SleeperEngine
             _lastSleeperRealName = null;
         }
 
-        // Ts are protected from each other from round start until 30s after buy time ends
         _tImmuneUntil = (rules?.WarmupPeriod ?? false) ? 0f : float.MaxValue;
 
         _bots?.OnRoundStart(rules?.WarmupPeriod ?? false);
 
-        // Give C4 fairly across all alive Ts (bots included) right after round start spawns settle
+        // Re-assert any CT points we awarded if the engine rewrote the scorebook
+        if (_ctScoreFloor > 0)
+        {
+            _host.AddTimer(0.5f, ReassertCtScoreFloor);
+            _host.AddTimer(1.6f, ReassertCtScoreFloor);
+        }
+
         _host.AddTimer(0.35f, DistributeBombFairly);
         _host.AddTimer(_cfg.RevealDelay, AssignRoles);
         if (_mode == SleeperMode.Infected && _cfg.IntelEnabled)
             _host.AddTimer(_cfg.RevealDelay + _cfg.IntelDelay, SendIntel);
 
         return HookResult.Continue;
+    }
+
+    // Restores the CT score to the highest value we have awarded if the game dropped it.
+    private void ReassertCtScoreFloor()
+    {
+        if (!_roundLive || _ctScoreFloor <= 0) return;
+        try
+        {
+            var ct = FindCtTeam();
+            if (ct == null) return;
+            if (ct.Score < _ctScoreFloor)
+            {
+                Log($"CT score re-asserted: {ct.Score} -> {_ctScoreFloor}");
+                ct.Score = _ctScoreFloor;
+                Dirty(ct, "CTeam", "m_iScore");
+            }
+            else if (ct.Score > _ctScoreFloor)
+            {
+                _ctScoreFloor = ct.Score;
+            }
+        }
+        catch { }
     }
 
     private HookResult OnFreezeEnd(EventRoundFreezeEnd e, GameEventInfo info)
@@ -749,7 +741,6 @@ public sealed class SleeperEngine
         return HookResult.Continue;
     }
 
-    // Allows bots to spawn with the bomb at the same fair rate as human players
     private void DistributeBombFairly()
     {
         if (!_roundLive || _bombDistributed) return;
@@ -801,8 +792,6 @@ public sealed class SleeperEngine
         }
         _assignTries = 0;
 
-        // The sleeper is picked once per game and keeps the role through deaths and rounds.
-        // A new one is only picked at game start, or if the old one left or changed team.
         CCSPlayerController persistent = null;
         if (_gameMole != null && _gameMole.IsValid)
             persistent = ts.FirstOrDefault(p => p.Slot == _gameMole.Slot);
@@ -846,8 +835,6 @@ public sealed class SleeperEngine
         _bots?.OnRolesAssigned(_mole, _decoy);
     }
 
-    // ---------- bomb stealing (Sleeper mechanic) ----------
-
     internal bool StealBombFromCarrier(CCSPlayerController carrier, CCSPlayerController sleeper)
     {
         if (carrier == null || !carrier.IsValid || !Alive(carrier) || carrier.TeamNum != 2) return false;
@@ -878,7 +865,6 @@ public sealed class SleeperEngine
         {
             ResetC4EntityState(c4);
 
-            // Switch carrier off C4 first so RemoveItemByDesignerName doesn't leave a dangling active weapon
             var cp = P(carrier);
             var active = cp?.WeaponServices?.ActiveWeapon?.Value;
             if (active != null && active.IsValid && string.Equals(active.DesignerName, "weapon_c4", StringComparison.OrdinalIgnoreCase))
@@ -895,7 +881,6 @@ public sealed class SleeperEngine
             {
                 if (!_roundLive) return;
 
-                // Ensure no ghost C4 remains on the old carrier
                 var oldC = Utilities.GetPlayers().FirstOrDefault(p => p != null && p.IsValid && p.Slot == carrierSlot);
                 if (oldC != null)
                 {
@@ -913,7 +898,6 @@ public sealed class SleeperEngine
                 if (FindC4OnPlayer(t) == null)
                     t.GiveNamedItem("weapon_c4");
 
-                // Reset CC4 arming flags after spawn settles on the following frame
                 Server.NextFrame(() =>
                 {
                     if (!_roundLive) return;
@@ -1028,7 +1012,6 @@ public sealed class SleeperEngine
         if (_cfg.DecoyEnabled) TickDecoy(delta, bomb);
     }
 
-    // Logs the state of any human T holding attack or use with the C4 out. Slot numbers only, no names or roles.
     private static string ReadProp(object o, string name)
     {
         try
@@ -1188,7 +1171,6 @@ public sealed class SleeperEngine
         _host.AddTimer(0.75f, FinishRoundEnd);
     }
 
-    // Standard CT bot bomb defusal takeover (when Sleeper is dead or clock is critically low)
     internal void CompleteCtBotDefuse(CCSPlayerController bot)
     {
         if (!_roundLive || _sleeperDefused) return;
@@ -1254,6 +1236,7 @@ public sealed class SleeperEngine
 
         if (rules.RoundWinStatus != 0) return;
 
+        // Correct only if the engine failed to award the CT point itself
         int now = CtScore();
         if (now >= 0 && now == _ctScoreAtWin)
         {
@@ -1262,6 +1245,7 @@ public sealed class SleeperEngine
             AwardCtRoundWin(rules);
         }
 
+        // Round result only. TerminateRound does the TotalRoundsPlayed increment, so we must not.
         try
         {
             int roundIdx = rules.TotalRoundsPlayed;
@@ -1270,20 +1254,18 @@ public sealed class SleeperEngine
         }
         catch { }
 
-        try { rules.TotalRoundsPlayed++; } catch { }
-        try { rules.RoundsPlayedThisPhase++; } catch { }
-        try
-        {
-            rules.NumConsecutiveCTLoses = Math.Max(0, rules.NumConsecutiveCTLoses - 1);
-            rules.NumConsecutiveTerroristLoses = Math.Min(4, rules.NumConsecutiveTerroristLoses + 1);
-        }
-        catch { }
-
         try { rules.BombDefused = true; } catch { }
         try { rules.BombPlanted = false; } catch { }
 
         rules.TerminateRound(5f, RoundEndReason.BombDefused);
-        Log($"fallback round terminated for CTs (totalRounds={rules.TotalRoundsPlayed}, ctScore={CtScore()}, bonus={_sleeperCtBonus})");
+        Log($"round terminated for CTs (totalRounds={rules.TotalRoundsPlayed}, ctScore={CtScore()}, bonus={_sleeperCtBonus})");
+
+        // Verify the point stuck once the engine has processed the transition
+        _host.AddTimer(0.6f, () =>
+        {
+            if (CtScore() >= 0 && CtScore() == _ctScoreAtWin) AwardCtRoundWin(rules);
+            _host.AddTimer(1.4f, ReassertCtScoreFloor);
+        });
     }
 
     private void HoldDefusedState()
@@ -1484,8 +1466,6 @@ public sealed class SleeperEngine
         _maskedMoleOriginalName = null;
     }
 
-    // ---------- native defuse look + defuser movement lock ----------
-
     internal void BeginBotDefuseBar(CCSPlayerPawn pawn, float seconds) => BeginDefuseBar(pawn, seconds);
     internal void HoldBotLikeDefuser(CCSPlayerController who, CCSPlayerPawn pawn) => HoldLikeDefuser(who, pawn);
     internal void ReleaseBotDefuser(CCSPlayerController who, CCSPlayerPawn pawn) => ReleaseDefuser(who, pawn);
@@ -1589,8 +1569,6 @@ public sealed class SleeperEngine
         if (ent == null || !ent.IsValid) return;
         try { Utilities.SetStateChanged(ent, cls, field); } catch { }
     }
-
-    // ---------- sleeper victory panel ----------
 
     private const bool MaskMvpAvatar = true;
     private const string SleeperWinSubtitle = "The Sleeper defused the bomb.";
@@ -1704,7 +1682,6 @@ public sealed class SleeperEngine
         var attacker = e.Attacker;
         if (victim == null || attacker == null || !victim.IsValid || !attacker.IsValid) return HookResult.Continue;
 
-        // Post-defusal rule: CTs cannot harm the Sleeper; Ts can freely kill the Sleeper
         if (_moleWonRound && _mole != null && _mole.IsValid && victim.Slot == _mole.Slot)
         {
             if (attacker.TeamNum == 3)
@@ -1887,8 +1864,6 @@ public sealed class SleeperEngine
         return HookResult.Continue;
     }
 
-    // ---------- intel ----------
-
     private void SendIntel()
     {
         if (!_roundLive || _mole == null || _mole.IsBot || P(_mole)?.AbsOrigin == null) return;
@@ -1910,8 +1885,6 @@ public sealed class SleeperEngine
         int i = (int)MathF.Round((((deg % 360f) + 360f) % 360f) / 45f) % 8;
         return dirs[i];
     }
-
-    // ---------- commands (human + bot shared logic) ----------
 
     private void CmdHelp(CCSPlayerController p, CommandInfo info)
     {
@@ -1959,7 +1932,6 @@ public sealed class SleeperEngine
         return string.IsNullOrWhiteSpace(s) ? null : s;
     }
 
-    // Command listener on say/say_team. Returning Handled swallows the line so !meet never echoes.
     private HookResult OnClientSay(CCSPlayerController? player, CommandInfo info)
     {
         if (player == null || !player.IsValid) return HookResult.Continue;
@@ -1972,7 +1944,6 @@ public sealed class SleeperEngine
         bool dot = raw.StartsWith(".meet", StringComparison.OrdinalIgnoreCase);
         if (!bang && !dot) return HookResult.Continue;
 
-        // Guard against "!meeting"
         if (raw.Length > 5 && !char.IsWhiteSpace(raw[5])) return HookResult.Continue;
 
         string rest = raw.Length > 5 ? raw.Substring(5).Trim() : "";
@@ -2042,7 +2013,6 @@ public sealed class SleeperEngine
 
         var now = Server.CurrentTime;
 
-        // Correct whatever was typed into the nearest real callout, and take its position.
         string canonical = null;
         Vector pos = null;
         _bots?.TryAutocorrectMeetLocation(rawLocation, sender, out canonical, out pos);
@@ -2073,7 +2043,6 @@ public sealed class SleeperEngine
         CCSPlayerController recipient = null;
         bool toDecoy = false;
 
-        // 20% chance the Decoy accidentally receives the message instead of the Sleeper
         if (decoyAlive && Random.Shared.NextDouble() < MeetDecoyLeakChance)
         {
             recipient = _decoy;
@@ -2386,8 +2355,6 @@ public sealed class SleeperEngine
         }
         return sb.ToString();
     }
-
-    // ---------- helpers ----------
 
     internal static CCSPlayerPawn GetPawn(CCSPlayerController p) => P(p);
     internal static bool IsAlive(CCSPlayerController p) => Alive(p);
