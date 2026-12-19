@@ -324,12 +324,6 @@ public sealed class SleeperBotAI
         {
             var mp = GetPersonality(mole);
             _sleeperPlantDelay = 1.5f + mp.Caution * 2.0f;
-            _engine.LogDebug($"Bot Sleeper {mole.PlayerName} plan={_sleeperPlan}");
-        }
-
-        if (decoy != null && decoy.IsBot)
-        {
-            _engine.LogDebug($"Bot Decoy {decoy.PlayerName} maxAttempts={_decoyMaxAttempts}");
         }
 
         if (!_freezeActive)
@@ -360,7 +354,6 @@ public sealed class SleeperBotAI
         _sleeperPlantDelay = 1.5f + (float)Random.Shared.NextDouble() * 2.0f;
         _sleeperNextDefuseTry = _bombPlanted ? Server.CurrentTime + _sleeperPlantDelay : 0f;
         _sleeperScanInit = false;
-        _engine.LogDebug($"Bot {newMole.PlayerName} inherited Sleeper role via Infected mode.");
     }
 
     public void OnSleeperDown()
